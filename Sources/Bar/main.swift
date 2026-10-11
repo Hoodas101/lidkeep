@@ -1246,6 +1246,10 @@ final class ScreenController {
         let t = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let self else { return }
             if switchPlanIfPowerSourceChanged() { self.onStateChange?() }
+            // 待恢复的内屏亮度与「方案要求什么」无关：只要此刻已开盖就该还回去。
+            // 放在这里而不是 patrolLidDaemon 里 —— 后者在方案不要求合盖运行时直接早退，
+            // 于是用户一改方案，那块亮度就永远等不到恢复（屏幕一直是黑的）。
+            if consumePendingBrightness() { blog("bar: 已恢复上次合盖退出时保留的内屏亮度") }
             self.patrolLidDaemon()
         }
         RunLoop.main.add(t, forMode: .common)
@@ -1258,7 +1262,22 @@ final class ScreenController {
     /// 关闭动作交给方案变更路径，避免把用户手动 `lidkeep nosleep on` 起的守护误杀。
     private func patrolLidDaemon() {
         let p = activePlan(cfg)
-        guard p.lid == .nothing else { return }
+        guard p.lid == .nothing else {
+            // 方案不再要求合盖运行：超时标记已无意义，清掉，
+            // 免得用户下次把方案改回「合盖不睡」时被一个陈旧标记挡住。
+            clearLidTimeoutFired()
+            return
+        }
+        // 本次合盖周期已因超时放开：开盖之前不再拉起。少了这一步，刚放开 15 秒后
+        // 守护就被重新拉起来，用户设的「合盖满 N 分钟自动放开」等于不存在。
+        if lidTimeoutFired() {
+            let smc = SMCLid()
+            if smc.open(), smc.lidClosed() == false {
+                clearLidTimeoutFired()          // 已开盖 → 清除，下一个合盖周期恢复正常
+            } else {
+                return
+            }
+        }
         // 上次失败的原因若已消失（插上电了 / 助手装好了），就地清掉退避、立刻重试。
         // 不这样的话用户插上电还要干等退避结束，观感就是「设置不管用」。
         //
@@ -1654,6 +1673,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private var battLidPop: NSPopUpButton!
     private var planSummaryLabel: NSTextField!
     private var lidBlackoutBtn: NSButton!
+    private var lidOnCommandField: NSTextField!    // 合盖时执行的命令
+    private var lidOffCommandField: NSTextField!   // 开盖时执行的命令
+    private var lidTimeoutPop: NSPopUpButton!      // 合盖保持唤醒的时限
     private var helperLabel: NSTextField!
     private var helperBtn: NSButton!
     private var restorePop: NSPopUpButton!
@@ -1665,6 +1687,14 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
 
     private let timeoutChoices: [(String, Double)] = [
         (L("不启用（一直保持黑屏）"), 0),
+        (L("30 分钟"), 1800), (L("1 小时"), 3600), (L("2 小时"), 7200),
+        (L("4 小时"), 14400), (L("8 小时"), 28800), (L("12 小时"), 43200)
+    ]
+
+    /// 合盖保持唤醒的时限。与 timeoutChoices 分开而不是复用：那个是「黑屏兜底不启用」，
+    /// 这个是「合盖后不限时长」，第一项文案差一个词、含义差很多，混用会让用户误读。
+    private let lidTimeoutChoices: [(String, Double)] = [
+        (L("不限（合盖后一直保持唤醒）"), 0),
         (L("30 分钟"), 1800), (L("1 小时"), 3600), (L("2 小时"), 7200),
         (L("4 小时"), 14400), (L("8 小时"), 28800), (L("12 小时"), 43200)
     ]
@@ -1743,9 +1773,25 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         helperBtn = NSButton(title: L("安装提权助手…"), target: self, action: #selector(onInstallHelper(_:)))
         helperRow.addArrangedSubview(helperBtn)
         helperLabel = wrapLabel("")
-        let lidViews: [NSView] = [lidBlackoutBtn, wrapLabel(
-            L("需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
-            helperRow, helperLabel]
+
+        // 合盖 / 开盖两条命令：守护以**当前用户权限**经 /bin/sh -c 执行，
+        // 典型用法是「合盖时把本地大模型停掉、开盖再拉起来」这类降耗动作。
+        lidOnCommandField = commandField(#selector(onLidOnCommandChanged(_:)))
+        lidOffCommandField = commandField(#selector(onLidOffCommandChanged(_:)))
+
+        lidTimeoutPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        lidTimeoutPop.addItems(withTitles: lidTimeoutChoices.map { $0.0 })
+        lidTimeoutPop.target = self; lidTimeoutPop.action = #selector(onLidTimeoutChanged(_:))
+
+        let lidViews: [NSView] = [
+            lidBlackoutBtn,
+            formRow(L("合盖执行"), lidOnCommandField),
+            formRow(L("开盖执行"), lidOffCommandField),
+            formRow(L("合盖满"), lidTimeoutPop),
+            wrapLabel(L("需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
+            wrapLabel(L("命令以你的用户权限执行，与在终端里敲一条等价。到点自动放开，让 Mac 回到默认睡眠。")),
+            helperRow, helperLabel
+        ]
         stack.addArrangedSubview(group(L("合盖运行"), stackOf(lidViews)))
 
         // —— 恢复后的亮度
@@ -2003,6 +2049,19 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         return s
     }
 
+    /// 命令输入框。用等宽字体：命令里常见路径与参数，比例字体下容易看错字符。
+    /// 落盘时机是回车 / 失焦，不是每次击键 —— 每次击键都 commit() 会写盘并重建面板，
+    /// 输入框会在打字过程中反复失去焦点。
+    private func commandField(_ action: Selector) -> NSTextField {
+        let f = NSTextField(string: "")
+        f.placeholderString = L("留空 = 不执行")
+        f.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        f.target = self
+        f.action = action
+        f.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        return f
+    }
+
     // MARK: 同步
     func syncFromConfig() {
         cfg = ctl.cfg
@@ -2011,6 +2070,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         hkRecorder?.isEnabled = cfg.hotkeyEnabled
         timeoutPop?.selectItem(at: timeoutChoices.firstIndex { $0.1 == cfg.timeout }
                               ?? timeoutChoices.firstIndex { $0.1 == 43200 }!)
+        lidOnCommandField?.stringValue = cfg.lidOnCommand
+        lidOffCommandField?.stringValue = cfg.lidOffCommand
+        lidTimeoutPop?.selectItem(at: lidTimeoutChoices.firstIndex { $0.1 == cfg.lidTimeout }
+                                  ?? lidTimeoutChoices.firstIndex { $0.1 == 0 }!)
 
         let floor = cfg.batteryFloor
         battSlider?.intValue = Int32(floor)
@@ -2205,6 +2268,33 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         cfg.timeout = timeoutChoices[timeoutPop.indexOfSelectedItem].1
         commit()
     }
+
+    /// 合盖 / 开盖命令。守护在每次合盖、开盖时重新读配置，所以改完即时生效，无需重启。
+    @objc private func onLidOnCommandChanged(_ sender: Any?) {
+        cfg.lidOnCommand = lidOnCommandField.stringValue
+        commit()
+    }
+    @objc private func onLidOffCommandChanged(_ sender: Any?) {
+        cfg.lidOffCommand = lidOffCommandField.stringValue
+        commit()
+    }
+
+    /// 合盖时限由守护在**启动时**经命令行参数接收，所以改完必须重启守护才生效。
+    /// 不重启的话用户改了时限却看不到任何变化，而界面又显示新值 —— 最坏的那种不一致。
+    @objc private func onLidTimeoutChanged(_ sender: Any?) {
+        cfg.lidTimeout = lidTimeoutChoices[lidTimeoutPop.indexOfSelectedItem].1
+        ctl.cfg = cfg
+        commit()
+        guard ctl.lidOn else { return }
+        _ = ctl.setLidAwake(false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self else { return }
+            if self.ctl.setLidAwake(true) != nil {
+                self.lidTimeoutPop.selectItem(at: self.lidTimeoutChoices.firstIndex {
+                    $0.1 == self.ctl.cfg.lidTimeout } ?? 0)
+            }
+        }
+    }
     /// 滑块此刻是否正被拖动。
     ///
     /// NSSlider 默认 `isContinuous = true`：拖一次会触发几十次 action，而 `commit()` 要
@@ -2272,6 +2362,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         c.batteryFloor = cfg.batteryFloor
         c.batteryAction = cfg.batteryAction
         c.lidBlackout = cfg.lidBlackout
+        c.lidOnCommand = cfg.lidOnCommand
+        c.lidOffCommand = cfg.lidOffCommand
+        c.lidTimeout = cfg.lidTimeout
         c.autoCheckUpdate = cfg.autoCheckUpdate
         ScreenController.shared.writeConfig(c)
         cfg = c

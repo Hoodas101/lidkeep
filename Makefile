@@ -76,14 +76,15 @@ icon:
 #
 # 三层，从快到慢、从静态到动态：键覆盖 → 源码结构断言 → 真实端到端。
 # regress.sh 只读、不碰屏幕、几秒跑完，所以串在这里而不是留一个没人记得跑的
-# 目标：那 58 条断言是「这批修复会不会被后人改回去」的唯一守卫，写成孤儿
+# 目标：那些断言是「这批修复会不会被后人改回去」的唯一守卫，写成孤儿
 # 目标就等于没写。单跑用 `make regress`。
 test: cli dev-tools
 	@python3 dev-tools/check-l10n.py .
 	@./dev-tools/regress.sh
 	@./dev-tools/smoke.sh
 
-# 源码结构断言（regress.sh，58 条）。改完源码想快速自查时单跑这个。
+# 源码结构断言（regress.sh，条数由脚本自己打印，不在此处写死）。
+# 改完源码想快速自查时单跑这个。
 regress: cli dev-tools
 	@./dev-tools/regress.sh
 
@@ -121,7 +122,7 @@ endef
 SHARED := Sources/Shared/Version.swift $(wildcard Sources/Shared/L10n*.swift) \
           Sources/Shared/Config.swift Sources/Shared/PowerPlan.swift \
           Sources/Shared/SystemState.swift Sources/Shared/Ownership.swift \
-          Sources/Shared/Notify.swift
+          Sources/Shared/Notify.swift Sources/Shared/SMC.swift
 cli: version-file
 	$(call compile-universal,Sources/CLI/main.swift $(SHARED),lidkeep,build/lidkeep)
 

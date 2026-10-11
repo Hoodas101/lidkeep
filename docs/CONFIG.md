@@ -30,6 +30,9 @@
 | `autoNosleep` | Bool | `false` | 关屏时联动防睡眠（投影，真值在方案 `keepAwake`） |
 | `lidAwake` | Bool | `false` | 合盖不睡眠长期模式（投影，真值在方案 `lid`） |
 | `lidBlackout` | Bool | `true` | 合盖时熄灭内屏（独立开关） |
+| `lidTimeout` | Double | `0` | 合盖保持唤醒的时限（秒），从**合盖那一刻**起算；`0` = 不限 |
+| `lidOnCommand` | String | `""` | 合盖熄屏后执行的命令；`""` = 不执行 |
+| `lidOffCommand` | String | `""` | 开盖 / 超时 / 守护退出时执行的命令；`""` = 不执行 |
 | `lang` | String | `"auto"` | 界面语言：`auto`(跟随系统) / `zh` / `en` / `ja` / `ko` / `de` / `fr` / `es` |
 | `keepDisplayOn` | Bool | `false` | 保持屏幕常亮（投影，真值在方案 `displayOn`） |
 | `autoCheckUpdate` | Bool | `true` | 后台自动检查更新（节流 24h） |
@@ -69,6 +72,33 @@
 
 三个开关互不排斥：`keepAwake` 作用于系统、`displayOn` 作用于显示器、`lid` 独立于前两者。
 
+## 合盖命令（`lidOnCommand` / `lidOffCommand`）
+
+「合盖保持唤醒」通常是为了让机器替你做点事（远程接入、跑编译、挂着本地模型）。
+这两条命令让你在合盖/开盖时自动把周边环境一起切换，例如合盖时关掉本地大模型服务、
+开盖时再拉起来。
+
+| 字段 | 何时执行 | 执行几次 |
+|---|---|---|
+| `lidOnCommand` | 合盖、内屏熄灭之后 | 每个合盖周期**至多一次** |
+| `lidOffCommand` | 开盖 / `lidTimeout` 到点 / 守护被停止 | 对应周期**恰好一次** |
+
+两条命令是**成对**的：只有 `lidOnCommand` 真的执行过，退出时才会去跑
+`lidOffCommand`；因此「超时自动放开」这条路径不会留下「起了服务却没人关」的状态。
+
+执行细节：
+
+- 经 `/bin/sh -c` 执行，**30 秒**超时，超时或失败只记日志，不阻塞守护。
+- 环境里会补上 `/opt/homebrew/bin` 与 `/usr/local/bin`——从访达启动的 App
+  继承到的 `PATH` 几乎为空，不补的话 `node`、`ffmpeg` 这类命令会找不到。
+- 会清掉内部的 `LIDKEEP_QUIET` 开关，所以你指定的命令仍能弹通知。
+- **不以 root 运行**，与提权助手无关；助手仍然只认四个字面量参数。
+
+> 合盖命令在**内屏熄灭之后**才执行（若熄屏开关已关掉，则合盖判定一成立就执行）。
+> 顺序是刻意的：命令可能耗满 30 秒，先熄屏才能让屏幕立刻黑下去，
+> 而不是「盖子已经合上、屏幕还亮着等命令跑完」。
+> 反过来，命令里如果自己去动显示器亮度，会和 LidKeep 的熄屏逻辑打架。
+
 ## 修改配置的两种方式
 
 **1. 用 CLI（推荐，自动保持方案/投影一致）：**
@@ -78,6 +108,9 @@ lidkeep config --key 11 --mods ctrl,alt,cmd --timeout 43200
 lidkeep config --battery 20                 # 电量下限 %
 lidkeep config --battery-action 0           # 0/1/2
 lidkeep config --hotkey off                 # 关闭全局热键
+lidkeep config --lid-timeout 7200           # 合盖保持唤醒最多 2 小时（0 = 不限）
+lidkeep config --lid-on  "pkill llama-server"        # 合盖时执行
+lidkeep config --lid-off "open -a Ollama"            # 开盖/超时/退出时执行
 lidkeep plan --ac --lid nothing             # 接电时合盖保持唤醒
 lidkeep plan --battery --keep-awake off --display-on on
 lidkeep plan --keep-awake on               # 不加 --ac/--battery = 同时改两套

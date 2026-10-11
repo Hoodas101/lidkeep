@@ -28,6 +28,13 @@ set -uo pipefail
 # 需要测英文时: SMOKE_LANG=en ./dev-tools/smoke.sh
 export LIDKEEP_LANG="${SMOKE_LANG:-zh}"
 
+# 电量守卫会拦住「开启防睡眠」，而它同时取决于真实电池状态与 config 里的 batteryFloor：
+# 本机（有电池）电量低于下限时，【6】【7】【12】会集体假失败，看起来像代码回归 ——
+# 本机实测踩到过（batteryFloor=80 / 电量 75%）。CI 的 runner 没有电池，那里不会出现，
+# 所以这条只会在开发者自己的机器上骗人，正是最该钉死的一类。把电池状态钉成
+# 「接电源 95%」，让结果只取决于代码；需要验证低电量路径的用例（【4】）自己覆盖它。
+export LK_SIMULATE_BATTERY="${LK_SIMULATE_BATTERY:-95,ac,charging}"
+
 B="${1:-build/lidkeep}"
 CFG="$HOME/Library/Application Support/LidKeep/config.json"
 SUP_DIR="$(dirname "$CFG")"      # 配置与状态文件同目录（_sim-battery / nosleep.pid 等）

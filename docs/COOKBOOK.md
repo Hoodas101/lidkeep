@@ -59,6 +59,17 @@ lidkeep plan --ac --lid nothing
 注意：合盖 + 电池 + 不睡是耗电最快的组合，已受电量下限保护（低于下限自动放手）。
 长期合盖建议**接电源**。
 
+合盖运行现在还有两个开关，专门用来防止「忘了关」：
+
+```bash
+# 合盖最多顶 2 小时，到点自动释放机器并退出守护（0 = 不限）
+lidkeep config --lid-timeout 7200
+
+# 合盖 / 开盖时执行命令。成对：on 每个合盖周期至多一次，off 在该周期结束时恰好一次
+lidkeep config --lid-on  "…"
+lidkeep config --lid-off "…"
+```
+
 ---
 
 ## 4. Home Assistant / 监控面板
@@ -118,3 +129,30 @@ LIDKEEP_LANG=zh lidkeep doctor   # 强制中文输出（调试时方便对照）
 
 如果 `disablesleep` 被某远程控制软件（ToDesk / UURemote / TeamViewer）占用，
 `doctor` 会明确说「被远程软件持有」，而不是把它当残留让你去修，这种情况是正常的。
+
+---
+
+## 8. 合盖即停掉耗电大户（本地大模型 / 编译 / 下载）
+
+笔记本合盖塞进包里继续跑，最常见的事故是：本机挂着一个大模型服务
+（Ollama、llama.cpp、ComfyUI 之类）没人关，机器被顶着不睡、风扇在包里狂转，
+一晚上掉掉大半电。用两条合盖命令把「机器的行为」和「服务的行为」绑在一起：
+
+```bash
+lidkeep config --lid-timeout 7200                                  # 兜底：最多顶 2 小时
+lidkeep config --lid-on  "pkill -f llama-server; pkill -f ollama"   # 合盖时停服务
+lidkeep config --lid-off "open -a Ollama"                          # 开盖 / 超时 / 退出时拉起来
+```
+
+要点：
+
+- `--lid-off` 在**开盖、超时、守护被停止**这三条路径上都会执行，所以超时自动放开之后，
+  不会留下一个还在跑的服务。
+- 命令以**你的身份**、经 `/bin/sh -c` 执行，30 秒上限；**不经提权助手**，不需要额外授权。
+- 环境里的 `PATH` 已补 `/usr/local/bin` 与 `/opt/homebrew/bin`——从访达启动的 App 继承到的
+  `PATH` 几乎为空，不补的话 `pkill`、`node`、`ffmpeg` 这类命令会找不到。
+- 命令在**内屏熄灭之后**才执行，所以不会和熄屏逻辑打架。
+
+> 想查「到底是谁顶着不让睡」：`pmset -g assertions`。除了你自己的服务，
+> 第三方远程控制软件（ToDesk、向日葵、UURemote 等）也会持有断言，`lidkeep doctor`
+> 会把这种情况和真正的残留区分开。

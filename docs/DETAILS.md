@@ -30,7 +30,7 @@ behavior behind the brightness trick, thermal protection, FAQ and development.
 - **Hotkey Self-test**: synthesizes your hotkey once and verifies the delivery path (no side effects)
 - **Open Log**
 
-The four settings tabs cover: **General** (both power plans side by side, restore brightness, blank the display when the lid closes), **Hotkey** (record any combination, enable/disable the global hotkey, fallback timeout), **Battery** (custom floor + what happens when it is hit), and **Other** (launch at login, automatic update checks, safety note).
+The four settings tabs cover: **General** (both power plans side by side, restore brightness, blank the display when the lid closes, the closed-lid deadline and the two commands that run on lid close / lid open), **Hotkey** (record any combination, enable/disable the global hotkey, fallback timeout), **Battery** (custom floor + what happens when it is hit), and **Other** (launch at login, automatic update checks, safety note).
 
 **CLI**:
 
@@ -47,6 +47,9 @@ lidkeep service install        # run the CLI as a launchd service (menu app not 
 lidkeep config --key 11 --mods ctrl,alt,cmd --timeout 43200
 lidkeep config --battery 20    # battery floor %: refuse/exit blackout below it (0 = off)
 lidkeep config --auto-nosleep  # link anti-sleep to blackout; auto-reset on restore
+lidkeep config --lid-timeout 7200           # cap closed-lid running at 2h (0 = no limit)
+lidkeep config --lid-on  "pkill llama-server"   # run on lid close
+lidkeep config --lid-off "open -a Ollama"       # run on lid open / deadline / stop
 lidkeep plan                    # show both power plans and which one is active right now
 lidkeep plan --ac --lid nothing                  # lid-closed running while plugged in
 lidkeep plan --battery --keep-awake off --display-on on
@@ -72,7 +75,14 @@ lidkeep nosleep status                 # level / power source / uptime
 lidkeep nosleep off                    # stop and reset
 ```
 
-**Lid-closed anti-sleep**: open **When the lid closes** in the menu bar and pick **Keep awake** — no terminal needed. The built-in panel turns off, the machine keeps running, and downloads / remote access / external displays / long tasks all keep going. The daemon polls the SMC lid switch (MSLD key); on lid close it zeroes the built-in display brightness and restores it when the lid opens — the built-in panel only, external displays are never touched; when the daemon stops (battery floor / timeout / manual off) the brightness is restored too, never leaving a black screen behind. Turn it off separately with **Blank the built-in display when the lid closes** on the General tab. The flag is saved in config; the daemon is restored automatically after app or system restarts.
+**Lid-closed anti-sleep**: open **When the lid closes** in the menu bar and pick **Keep awake** — no terminal needed. The built-in panel turns off, the machine keeps running, and downloads / remote access / external displays / long tasks all keep going. The daemon polls the SMC lid switch (MSLD key); on lid close it zeroes the built-in display brightness and restores it when the lid opens — the built-in panel only, external displays are never touched. Turn blanking off separately with **Blank the built-in display when the lid closes** on the General tab; lid detection, the deadline and the commands below keep working either way. The flag is saved in config; the daemon is restored automatically after app or system restarts.
+
+Two extras cover the cases where closed-lid running is meant to be temporary, or needs to drag the rest of your setup along with it:
+
+- **A deadline.** `lidTimeout` (Settings ▸ General, or `--lid-timeout`) counts from the moment the lid closes; when it passes, the daemon releases the machine and stops. Without it, "keep awake" has no upper bound — it holds until something else stops it. The app patrols every 15 seconds and would otherwise restart the daemon within 15 seconds of the deadline, so the deadline leaves a short-lived marker that the patrol honours while the lid is still shut. Opening the lid clears the marker, so the setting can never get permanently stuck.
+- **Commands on the transition.** `lidOnCommand` / `lidOffCommand` (Settings ▸ General, or `--lid-on` / `--lid-off`) run through `/bin/sh -c` with a 30-second cap, as your user — the privileged helper is not involved. The `PATH` is padded with `/opt/homebrew/bin` and `/usr/local/bin`, because an app launched from Finder inherits almost nothing, and the internal quiet flag is cleared so a command you asked for can still notify you. The pair is symmetric: `on` fires at most once per closed-lid cycle, and `off` fires exactly once when that cycle ends — on lid open, on the deadline, or when the daemon is stopped. A machine therefore never ends up with something started and nothing told to stop it.
+
+**Brightness on stop (changed in 2.2.7).** When the daemon stops while the lid is *still closed*, it no longer restores the brightness — doing so lit the built-in panel inside a shut lid, which is exactly what the feature exists to prevent. The saved value is handed off instead, and applied only once something confirms the lid is open: the app's power-source watcher checks every 15 seconds, and every CLI invocation checks at startup. A display left dark by an earlier exit therefore comes back on its own.
 
 **Why does the system level need a privileged helper?** Per `man caffeinate`, the `-s` assertion is effective **on AC power only**. Covering battery and closed-lid requires `pmset disablesleep`, which must run as root. Install the helper once (asks for your admin password):
 
@@ -180,8 +190,8 @@ Source layout (Swift requires the top-level file to be named `main.swift`, so ea
 
 - `Sources/CLI/main.swift`: command-line tool
 - `Sources/Bar/main.swift`: menu bar app
-- `Sources/Shared/`: the **single implementation** both targets compile (config model, system state and brightness, power plans, process ownership, localization, version)
-- `dev-tools/`: helpers plus `smoke.sh`, the `check-l10n.py` copy guard, and `audit-l10n-concat.py` (flags translated fragments that would glue together wrong — missing spaces, mismatched quotes)
+- `Sources/Shared/`: the **single implementation** both targets compile (config model, system state and brightness, power plans, process ownership, SMC lid sensor, localization, version)
+- `dev-tools/`: helpers plus `regress.sh` (source-level assertions, no screen access), `smoke.sh` (end-to-end), the `check-l10n.py` copy guard, and `audit-l10n-concat.py` (flags translated fragments that would glue together wrong — missing spaces, mismatched quotes)
 
 `make test` skips cases the current environment can't run (e.g. it won't do a real blackout while the menu bar app is live, since that would interrupt your session). Set `SMOKE_FULL=1` to force it.
 

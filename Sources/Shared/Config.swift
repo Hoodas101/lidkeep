@@ -65,6 +65,16 @@ func parseTimeoutArg(_ raw: String) -> Double? {
     return sanitizeTimeout(t)
 }
 
+/// 合盖超时（lidTimeout）的夹紧。与 sanitizeTimeout 同源，但**默认值不同**：
+/// 这个字段的 0 表示「不限」，所以 NaN / ±inf 必须回到 0，而不是回到 timeout 的 12 小时 ——
+/// 把「解析不了」兜成一个具体时长，用户会得到一个他从没设过的合盖时限，
+/// 而且是「合盖到点自己放开」，比设不上更难察觉。
+func sanitizeLidTimeout(_ v: Double) -> Double {
+    guard v.isFinite else { return 0 }
+    if v <= 0 { return 0 }
+    return min(v, timeoutUpperBound)
+}
+
 /// 电量触底时做什么（设置面板「电池」页可改，CLI `--battery-action` 对应）。
 /// 0 是默认值，与老配置兼容，勿改。
 enum BatteryAction: Int, CaseIterable {
@@ -117,7 +127,19 @@ struct Config: Codable {
     /// 使用电池时的运行方案。与 planAC 完全独立，互不覆盖。
     var planBattery: PowerPlan = PowerPlan()
 
-    enum CodingKeys: String, CodingKey { case keyCode, modFlags, timeout, restoreFixed, batteryFloor, batteryAction, autoNosleep, lidAwake, lidBlackout, lang, keepDisplayOn, schemaVersion, autoCheckUpdate, lastUpdateCheckAt, hotkeyEnabled, planAC, planBattery }
+    /// 合盖保持唤醒期间执行的两条命令（空字符串 = 不执行）。
+    /// 合盖熄屏后执行 `lidOnCommand`；开盖、合盖超时、守护退出时执行 `lidOffCommand`。
+    /// 以**当前用户权限**经 `/bin/sh -c` 执行，与用户自己在终端敲一条命令等价，
+    /// 绝不流经提权助手（那条路只认 on/off/status/detect 四个字面量）。
+    var lidOnCommand: String = ""
+    var lidOffCommand: String = ""
+
+    /// 合盖保持唤醒的时限（秒），从**合盖那一刻**起算；0 = 不限。
+    /// 到点自动放开：恢复亮度、释放断言、复位 disablesleep，让 Mac 回到默认睡眠行为。
+    /// 与 `timeout`（黑屏兜底）是两回事，两者可以同时生效。
+    var lidTimeout: Double = 0
+
+    enum CodingKeys: String, CodingKey { case keyCode, modFlags, timeout, restoreFixed, batteryFloor, batteryAction, autoNosleep, lidAwake, lidBlackout, lang, keepDisplayOn, schemaVersion, autoCheckUpdate, lastUpdateCheckAt, hotkeyEnabled, planAC, planBattery, lidOnCommand, lidOffCommand, lidTimeout }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -144,6 +166,10 @@ struct Config: Codable {
         // 用户会丢掉热键、语言、电量下限等**全部**设置。单个字段坏掉只该丢这一个字段。
         planAC = (try? c.decodeIfPresent(PowerPlan.self, forKey: .planAC)) ?? PowerPlan()
         planBattery = (try? c.decodeIfPresent(PowerPlan.self, forKey: .planBattery)) ?? PowerPlan()
+        // try? 而非 try：命令字段被写成数组/对象时只该丢这一个字段，不能让整份配置重置。
+        lidOnCommand = (try? c.decodeIfPresent(String.self, forKey: .lidOnCommand)) ?? ""
+        lidOffCommand = (try? c.decodeIfPresent(String.self, forKey: .lidOffCommand)) ?? ""
+        lidTimeout = sanitizeLidTimeout((try? c.decodeIfPresent(Double.self, forKey: .lidTimeout)) ?? 0)
     }
 
     /// 迁移配置。只由 loadConfig() 调用一次：init 里跑过的话，loadConfig 再跑会因版本已最新
@@ -195,7 +221,7 @@ func loadConfig() -> Config {
         let miss = planFieldsMissing(d)
         if c.migrate(missingAC: miss.ac, missingBattery: miss.battery) { saveConfig(c) }   // 迁移结果落盘
         else if planFieldsNeedRepair(d) { saveConfig(c) }                                   // 脏值落盘修复
-        else if timeoutNeedRepair(d) { saveConfig(c) }                                      // 非法 timeout 落盘修复
+        else if timeoutNeedRepair(d) || lidTimeoutNeedRepair(d) { saveConfig(c) }            // 非法超时落盘修复
         return c
     }
     var c = Config(); c.schemaVersion = configSchemaVersion
@@ -209,6 +235,14 @@ func timeoutNeedRepair(_ d: Data) -> Bool {
           let raw = o["timeout"] else { return false }
     guard let n = raw as? NSNumber else { return true }      // 字符串/数组/NSNull 都算坏
     return sanitizeTimeout(n.doubleValue) != n.doubleValue
+}
+
+/// 盘上的 lidTimeout 是否非法。与 timeoutNeedRepair 同一口径，理由相同。
+func lidTimeoutNeedRepair(_ d: Data) -> Bool {
+    guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+          let raw = o["lidTimeout"] else { return false }
+    guard let n = raw as? NSNumber else { return true }
+    return sanitizeLidTimeout(n.doubleValue) != n.doubleValue
 }
 
 /// 原子写：先写同目录临时文件再 rename。

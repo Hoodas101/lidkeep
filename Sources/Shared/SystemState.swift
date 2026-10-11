@@ -97,9 +97,14 @@ private func waitExitWithTimeout(_ p: Process, timeout: TimeInterval) -> Bool {
 /// （拉起/停止守护、复位 disablesleep 之类）。
 ///
 /// 超时后返回 -1，与「非零退出码」区分开：调用方据此知道「没跑成」而不是「跑了但失败」。
+///
+/// `env` 传 nil 时继承当前进程环境（多数调用点如此）；显式传入用于执行**用户配置的
+/// 命令**——守护由菜单栏 App 拉起，继承来的 PATH 未必包含 /opt/homebrew/bin，
+/// 用户写的 `ollama stop` 这类命令会「明明装了却找不到」。
 @discardableResult
-func sh(_ exe: String, _ a: [String], timeout: TimeInterval = 10.0) -> Int32 {
+func sh(_ exe: String, _ a: [String], timeout: TimeInterval = 10.0, env: [String: String]? = nil) -> Int32 {
     let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = a
+    if let env { p.environment = env }
     p.standardOutput = nil; p.standardError = nil; p.standardInput = nil
     try? p.run()
     if !waitExitWithTimeout(p, timeout: timeout) {
@@ -201,6 +206,97 @@ func restoreBrightness(_ v: Float) -> Bool {
 /// 而实际有一块屏还亮着，或亮度还停在错误值上。
 func failedDisplayNames() -> [String] {
     lastFailedDisplays.map { "CGDisplay \(String($0))" }
+}
+
+// MARK: - 内屏亮度（合盖熄屏专用，只动内屏，不碰外接屏）
+//
+// 合盖熄屏绝不能用 setBrightness(0)：那会把外接显示器也熄掉，而外接场景
+// （clamshell 模式）下用户可能正盯着外接屏工作。只操作内建显示器。
+//
+// 这一组原在 CLI/main.swift，下沉到这里是因为 Bar 也要用同一份：合盖守护退出时
+// 留下的「待恢复亮度」由 App 侧消费（见下方），两端各写一份实现迟早分叉。
+func builtinDisplays() -> [CGDirectDisplayID] {
+    onlineDisplays().filter { CGDisplayIsBuiltin($0) != 0 }
+}
+
+@discardableResult
+func setBuiltinBrightness(_ v: Float) -> Bool {
+    var ok = false
+    for id in builtinDisplays() { if setOneBrightness(id, v) { ok = true } }
+    return ok
+}
+
+func builtinBrightness() -> Float {
+    guard let id = builtinDisplays().first,
+          let h = dsHandle, let p = dlsym(h, "DisplayServicesGetBrightness") else { return -1 }
+    var v: Float = -1
+    return unsafeBitCast(p, to: DSGet.self)(id, &v) == 0 ? v : -1
+}
+
+// MARK: - 待恢复的内屏亮度（跨进程交接）
+//
+// 场景：合盖守护在「盖子仍然合着」的时候退出 —— 电源来源切换、电量触底、
+// 合盖超时、手动关闭都会走到这里。此时若照旧把亮度调回去，等于点亮一块合着的内屏；
+// 若系统又因第三方防睡眠断言（远控软件、互联服务）无法入睡，这一亮就是整夜。
+//
+// 但也不能就此不管：亮度是经 DisplayServices 直接写进显示控制器的，守护走后没人
+// 恢复，用户开盖会看到黑屏。于是退出时把目标亮度落盘，交给下一个 LidKeep 进程
+// 在**确认已开盖**之后恢复。走文件而不是内存，是因为守护马上就退出了。
+let pendingBrightnessFile = base + "/pending-brightness"
+
+func writePendingBrightness(_ v: Float) {
+    try? String(v).write(toFile: pendingBrightnessFile, atomically: true, encoding: .utf8)
+}
+
+func clearPendingBrightness() {
+    try? fm.removeItem(atPath: pendingBrightnessFile)
+}
+
+/// 存在待恢复亮度、且此刻**确认已开盖**时，恢复它并清除标记。
+/// 返回 true = 本次真的恢复了一次（调用方据此记日志）。
+///
+/// 读不到 SMC（台式机 / 虚拟机）或仍处于合盖时**一律不消费**：判断不了盖子状态时
+/// 宁可把标记留着等下次，也不要在合盖状态下把屏幕点亮 —— 那正是本机制要防的事。
+@discardableResult
+func consumePendingBrightness() -> Bool {
+    guard let s = try? String(contentsOfFile: pendingBrightnessFile, encoding: .utf8),
+          let v = Float(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+    let lid = SMCLid()
+    guard lid.open(), let closed = lid.lidClosed(), closed == false else { return false }
+    guard setBuiltinBrightness(v) else { return false }
+    clearPendingBrightness()
+    return true
+}
+
+// MARK: - 合盖超时的交接标记
+//
+// 合盖守护到点自动放开后会退出，而菜单栏 App 的巡检一旦发现「方案要求合盖不睡、
+// 守护却没在跑」，会在 15 秒内把它重新拉起来 —— 时限就这样被当场撤销，
+// 用户看到的是「设了 30 分钟，实际一直不睡」，而且日志里只有一次「自动放开」。
+//
+// 所以超时放开时落一个标记，巡检看到它就跳过拉起，直到确认已经开盖才清除。
+// 带失效期：万一 App 长时间没运行（没人负责清除），标记不能把用户的设置永久冻结。
+let lidTimeoutFiredFile = base + "/lid-timeout-fired"
+let lidTimeoutFiredTTL: TimeInterval = 24 * 3600
+
+func markLidTimeoutFired() {
+    try? String(Date().timeIntervalSince1970)
+        .write(toFile: lidTimeoutFiredFile, atomically: true, encoding: .utf8)
+}
+
+func clearLidTimeoutFired() {
+    try? fm.removeItem(atPath: lidTimeoutFiredFile)
+}
+
+/// 本次合盖周期是否已因超时放开。超过失效期的残留视为无效，并顺手清掉。
+func lidTimeoutFired() -> Bool {
+    guard let s = try? String(contentsOfFile: lidTimeoutFiredFile, encoding: .utf8),
+          let t = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+    guard Date().timeIntervalSince1970 - t < lidTimeoutFiredTTL else {
+        clearLidTimeoutFired()
+        return false
+    }
+    return true
 }
 
 // MARK: - 电池状态（pmset -g batt，免授权）

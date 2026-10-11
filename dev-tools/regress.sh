@@ -33,6 +33,24 @@ setto() { py -c "import json,sys;p=sys.argv[1];d=json.load(open(p));d['timeout']
 getto() { py -c "import json,sys;print(json.load(open(sys.argv[1]))['timeout'])" "$CFG"; }
 
 # ---------------------------------------------------------------
+# 自检放在最前面：脚本自己中招时会在中途 unbound variable 中止，
+# 那时再检查就永远跑不到了。
+#
+# macOS 的 /bin/sh 是 bash 3.2，会把紧跟变量名的多字节字符吃进变量名
+# （`$lt0` 后面直接跟一个中文逗号，变量名就变成 `lt0，`）。有 set -u 时报 unbound variable；
+# 没有 set -u 时静默取空值 —— 后者会凭空造出一条永远通过的断言。
+n_bad=$(py - <<'PYEOF'
+import re
+src = open("dev-tools/regress.sh", encoding="utf-8").read()
+pat = re.compile(r'(?<!\{)\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7F])')
+print(len(pat.findall(src)))
+PYEOF
+)
+[ "${n_bad:-0}" = "0" ] \
+    && ok "变量引用未紧跟非 ASCII（中文不会被吃进变量名）" \
+    || bad "变量引用后紧跟非 ASCII（$n_bad 处）" "改成 \${VAR} 写法"
+
+# ---------------------------------------------------------------
 sec "P0-1 / P1-6  timeout 校验"
 
 for bad_v in 1e300 abc -5 nan inf 999999999 1e400; do
@@ -412,6 +430,110 @@ n_open=$(grep -rc 'notifyGateOpen' Sources/CLI/main.swift Sources/Bar/main.swift
 [ "$n_open" -ge 2 ] \
     && ok "闸门在运行时路径上被调用（$n_open 处）" \
     || bad "闸门几乎没被调用" "$n_open 处，可能只定义了没用上"
+
+# ---------------------------------------------------------------
+sec "合盖超时 / 合盖命令 / 退出时保留亮度"
+
+# 1) --lid-timeout 必须同时被守护入口与 nosleep on 解析，并进各自的白名单。
+#    只加一处的话，App 拉起守护时参数会被判成未知选项直接 exit(1) ——
+#    表现是「合盖不睡突然开启不了」，而日志里只有一条拒绝。
+n_lt=$(grep -c -- '--lid-timeout' Sources/CLI/main.swift || true)
+[ "$n_lt" -ge 5 ] \
+    && ok "--lid-timeout 在两条入口都被解析并入白名单（$n_lt 处）" \
+    || bad "--lid-timeout 解析点不足" "只有 $n_lt 处，守护入口与 nosleep on 需各解析 + 各白名单"
+
+# 2) 合盖超时必须从**合盖那一刻**起算。赋值点若落在守护启动处，
+#    接电源先起守护、几小时后才合盖的场景会把时限提前耗尽（等于没有）。
+grep -q 'lidClosedSince = Date()' Sources/CLI/main.swift \
+    && ok "合盖超时从合盖时刻起算（lidClosedSince 在合盖分支赋值）" \
+    || bad "合盖超时起算点缺失" "找不到 lidClosedSince = Date()，超时可能按守护启动时刻计"
+
+grep -q 'checkLidTimeout()' Sources/CLI/main.swift \
+    && ok "合盖超时检查挂在轮询上" \
+    || bad "合盖超时检查未被调用" "checkLidTimeout 定义了却没挂进轮询"
+
+# 3) 退出时若盖子仍合着，绝不能把内屏点亮 —— 这是本机实测到的耗电点
+#    （合盖 + 系统被第三方断言挡住不睡 = 整夜亮屏）。
+grep -q 'writePendingBrightness(lidSaved)' Sources/CLI/main.swift \
+    && ok "守护在合盖状态下退出时保留熄灭（改走待恢复标记）" \
+    || bad "退出时仍会点亮合盖中的内屏" "找不到 writePendingBrightness(lidSaved)"
+
+# 4) 反向：待恢复亮度只能在**确认已开盖**之后消费。
+#    少了这个条件，合盖状态下巡检会把屏幕点亮 —— 正是第 3 条要防的事。
+grep -q 'closed == false' Sources/Shared/SystemState.swift \
+    && ok "待恢复亮度只在确认开盖后消费" \
+    || bad "待恢复亮度缺开盖判断" "consumePendingBrightness 可能不检查盖子状态"
+
+grep -q 'consumePendingBrightness()' Sources/Bar/main.swift \
+    && ok "App 巡检会消费待恢复亮度" \
+    || bad "App 侧不消费待恢复亮度" "守护退出后留下的亮度标记没人处理，开盖会黑屏"
+
+# 5) 超时放开后必须挡住巡检的重拉，否则 15 秒后守护被重新拉起，时限形同虚设。
+grep -q 'lidTimeoutFired()' Sources/Bar/main.swift \
+    && ok "App 巡检会避让「本轮已超时放开」" \
+    || bad "超时放开会被巡检当场撤销" "patrolLidDaemon 未检查 lidTimeoutFired"
+
+grep -q 'lidTimeoutFiredTTL' Sources/Shared/SystemState.swift \
+    && ok "超时标记带失效期（App 长期不在也不会永久冻结设置）" \
+    || bad "超时标记没有失效期" "残留标记会把用户的设置一直挡住"
+
+# 6) 用户命令的执行面必须收窄：经 /bin/sh -c 单参数、补 PATH、清掉本程序的环境开关。
+grep -q 'sh("/bin/sh", \["-c", c\], timeout: 30, env: env)' Sources/CLI/main.swift \
+    && ok "合盖命令经 /bin/sh -c 执行且有 30 秒上限" \
+    || bad "合盖命令执行方式不符" "需要单 argv 传给 sh -c，并带超时"
+
+grep -q 'env.removeValue(forKey: "LIDKEEP_QUIET")' Sources/CLI/main.swift \
+    && ok "执行用户命令前清掉本程序的环境开关" \
+    || bad "LIDKEEP_QUIET 会泄漏进用户命令" "找不到对应的 removeValue"
+
+# 7) 合盖命令必须在**熄屏之后**才执行，顺序不能反。
+#    sh() 是阻塞调用，命令最多占满 30 秒；放在熄屏前面的话，「盖子合上」到
+#    「屏幕真的黑」之间会多出整段命令执行时间，用户看到盖着盖子还亮着屏 ——
+#    正是这个功能要消灭的那一幕。文档（CONFIG.md / COOKBOOK.md）也是按
+#    「先熄屏」写的，两边必须一致，所以这里查的是源码里的先后顺序。
+order=$(py - <<'PYEOF'
+src = open("Sources/CLI/main.swift", encoding="utf-8").read()
+body = src[src.index("func checkLid("):src.index("func checkLidTimeout(")]
+dim = body.find("setBuiltinBrightness(0.0)")
+cmd = body.find("runLidCommand(loadConfig().lidOnCommand")
+print("ok" if 0 <= dim < cmd else "dim=%d cmd=%d" % (dim, cmd))
+PYEOF
+)
+[ "$order" = "ok" ] \
+    && ok "合盖命令在熄屏之后执行（不会让合上的盖子多亮一段）" \
+    || bad "合盖命令跑在熄屏之前" "checkLid 里的先后顺序反了（${order}）：命令阻塞期间屏幕仍亮着"
+
+# 8) 命令绝不能流经提权助手：那条路只认四个字面量，任何拼接都是提权面扩大。
+grep -q '\["on", "off", "status", "detect"\]' Sources/Shared/SystemState.swift \
+    && ok "提权助手仍只接受四个字面量（用户命令不经它执行）" \
+    || bad "提权助手的参数白名单被改动" "helperExec 的允许列表不是原来那四个字面量"
+
+# 9) 熄屏开关不再连带关掉合盖检测：合盖时刻还要喂给合盖命令与合盖超时。
+grep -q 'if !blackoutOn && !simLid' Sources/CLI/main.swift \
+    && bad "关掉熄屏仍会禁用合盖检测" "旧的 !blackoutOn && !simLid 分支又回来了，合盖命令与超时会一起失效" \
+    || ok "熄屏开关与合盖检测已解耦"
+
+# 10) 配置往返：三个新字段必须能被 CLI 写入并读回，且 0 表示「不限」而不是被当成缺省。
+"$B" config --lid-timeout 1234 --lid-on "echo on" --lid-off "echo off" >/dev/null 2>&1
+lt=$(py -c "import json,sys;print(int(float(json.load(open(sys.argv[1]))['lidTimeout'])))" "$CFG" 2>/dev/null)
+lo=$(py -c "import json,sys;print(json.load(open(sys.argv[1]))['lidOnCommand'])" "$CFG" 2>/dev/null)
+[ "$lt" = "1234" ] && [ "$lo" = "echo on" ] \
+    && ok "合盖超时 / 合盖命令可写入并读回（lidTimeout=${lt}）" \
+    || bad "新配置字段往返失败" "lidTimeout=$lt lidOnCommand=$lo"
+
+"$B" config --lid-timeout 0 >/dev/null 2>&1
+lt0=$(py -c "import json,sys;print(int(float(json.load(open(sys.argv[1]))['lidTimeout'])))" "$CFG" 2>/dev/null)
+[ "$lt0" = "0" ] \
+    && ok "--lid-timeout 0 落盘为 0（不限），未被当成缺省" \
+    || bad "--lid-timeout 0 语义错误" "落盘值为 ${lt0}，应为 0"
+
+# 10) 非法值必须报错而不是被静默当成「不限」。
+out=$("$B" config --lid-timeout abc 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "31536000"; then
+    ok "--lid-timeout 非法值被拒绝"
+else
+    bad "--lid-timeout 非法值未被拒绝" "rc=$rc out=$out"
+fi
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

@@ -59,7 +59,7 @@ Day to day you only touch two of them; the rest live in **Settings…** and the 
 **Power plans work like Windows "Power Options."** Plugged-in and on-battery settings are stored separately, and they swap within seconds of unplugging. Each plan has three switches that don't conflict: *stay awake after the display sleeps*, *keep the display on*, *when the lid closes*. If a switch can't take effect (helper missing, battery low, machine hot) its own row is marked **not active** and says why, the parent row carries a `⚠`, and the app starts it as soon as conditions allow. Full detail in [docs/DETAILS.md](docs/DETAILS.md#usage).
 
 - **Remote host** (ToDesk / VNC / SSH). Run `lidkeep off` and leave it. If you forget to restore, the 12-hour fallback brings the display back.
-- **Closed in a bag.** Set **When the lid closes ▸ Keep awake**. The panel goes dark; downloads and builds continue.
+- **Closed in a bag.** Set **When the lid closes ▸ Keep awake**. The panel goes dark; downloads and builds continue. Give it a deadline (**Settings ▸ General**) so it can't hold the machine awake indefinitely, and a command to run on each transition — stop the local model server when the lid shuts, bring it back when the lid opens. Leaving it running with the lid shut is how a laptop cooks itself in a bag.
 - **Stepping away.** Hit the hotkey. ⚠️ Blanking is not locking; press ⌃⌘Q first.
 
 ```bash

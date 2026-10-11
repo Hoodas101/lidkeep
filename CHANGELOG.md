@@ -10,6 +10,82 @@ changed).
 
 ## [Unreleased]
 
+## [2.2.7] - 2026-10-11
+
+### Added
+
+- **Closed-lid operation now has a deadline.** "Keep awake when the lid closes"
+  had no upper bound: once started it held the machine awake until something
+  else stopped it. On the machine this was reported from, it had been holding
+  for five hours and counting. The new `lidTimeout` (seconds, counted from the
+  moment the lid closes; `0` = unlimited) is settable under **Settings ▸
+  General** or with `--lid-timeout`. When it passes, the daemon releases the
+  machine and exits on the normal path. The app patrols every 15 seconds and
+  would otherwise restart the daemon within 15 seconds of the deadline, making
+  the setting meaningless, so the timeout leaves a short-lived marker that the
+  patrol respects while the lid is still shut; the marker is dropped the moment
+  the lid opens, so the setting can never be permanently frozen.
+- **Run your own command on lid close, and another on lid open.** New
+  `lidOnCommand` / `lidOffCommand` (**Settings ▸ General**, or `--lid-on` /
+  `--lid-off`) shell out through `/bin/sh -c` when the lid closes and when it
+  opens again. The two are paired: `on` fires at most once per closed-lid cycle
+  and `off` fires exactly once when that cycle ends — on lid open, on the
+  deadline, or when the daemon is stopped — so a deadline release can never
+  leave a machine with something started and nothing told to stop it. The `on`
+  command runs **after** the display has gone dark, not before: `sh()` blocks,
+  so running it first would leave the panel lit for up to the full 30-second
+  command cap, which is the exact picture this feature exists to prevent.
+  Commands get a 30-second cap, a `PATH` that includes `/opt/homebrew/bin` and
+  `/usr/local/bin` (an app launched from Finder inherits almost nothing), and
+  have `LIDKEEP_QUIET` stripped, so a command you asked for is still allowed to
+  notify you. This is the hook for "shut the local model server down when the
+  lid shuts" — the case that motivated the feature.
+
+### Fixed
+
+- **Stopping the daemon while the lid was still closed lit the built-in panel.**
+  The stop path restored the saved brightness unconditionally, so the ordinary
+  sequence — lid closed, then the power source switches to battery, then the
+  battery plan says "sleep", then the daemon stops — ended with the panel
+  glowing inside a shut lid. Measured on a real machine: the lid closed at
+  08:08:31 with the brightness saved at 0.61, and at 13:09:57 the daemon
+  restored 0.61 while the lid was still shut. The value is now handed off
+  instead of applied: it is written to `pending-brightness` and restored only
+  once something confirms the lid is open. The app's power-source watcher checks
+  every 15 seconds and every CLI invocation checks at startup, so a display left
+  dark by an earlier exit comes back on its own rather than staying dark until
+  the next lid cycle.
+- **Turning off "blank the built-in display when the lid closes" also switched
+  off lid detection.** The SMC lid switch was only read when blanking was
+  enabled, so the two features that are about *what else happens* on lid close —
+  the deadline and the commands — went dead along with it, with no indication
+  anywhere that they had. Lid detection is now independent of the blanking
+  switch.
+
+### Changed
+
+- **`SMCLid` moved to `Sources/Shared/SMC.swift`.** Both ends need the lid state
+  now — the CLI to detect the close, the app to decide whether a handed-off
+  brightness may be restored — and this project has been bitten repeatedly by
+  two copies of one implementation drifting apart.
+- **`regress.sh` gained 17 assertions (58 → 75) and a guard against a `bash` 3.2
+  trap.** `/bin/sh` on macOS is bash 3.2, which swallows multibyte characters
+  into the variable name: `$VAR）` parses as a variable called `VAR）`. Under
+  `set -u` that is a hard error; without it the variable silently expands to
+  nothing and the assertion can never fail — a check that cannot fail is worse
+  than no check, because it reports green. The new guard scans the script for a
+  `$VAR` immediately followed by a non-ASCII byte and runs *first*, since a
+  script that aborts partway never reaches a guard placed further down. One of
+  the new assertions checks source order rather than presence — that the
+  closed-lid command sits after the brightness call inside `checkLid` — and was
+  verified against both a reordered and a deleted mutation, so it fails closed
+  instead of quietly passing.
+- **`smoke.sh` pins the simulated battery.** Three cases failed on a host with
+  `batteryFloor` set to 80 and a real charge of 75%: the battery guard correctly
+  refused to start, and the failures read like a code regression. The suite now
+  forces `LK_SIMULATE_BATTERY`, so its result depends on the code rather than on
+  the machine it happens to run on.
+
 ## [2.2.6] - 2026-10-08
 
 ### Fixed
@@ -445,7 +521,8 @@ changed).
 ## [1.1.0] - 2026-09-08
 - Initial release: blank the display while keeping the Mac awake.
 
-[Unreleased]: ../../compare/v2.2.6...HEAD
+[Unreleased]: ../../compare/v2.2.7...HEAD
+[2.2.7]: ../../compare/v2.2.6...v2.2.7
 [2.2.6]: ../../compare/v2.2.5...v2.2.6
 [2.2.5]: ../../compare/v2.2.3...v2.2.5
 [2.2.3]: ../../compare/v2.2.2...v2.2.3

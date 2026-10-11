@@ -51,7 +51,7 @@ external packages.
 
 ```bash
 make test    # 1. check-l10n.py  — key coverage across all six tables (blocking)
-             # 2. regress.sh     — 58 source-level assertions on the fixes above
+             # 2. regress.sh     — 75 source-level assertions on the fixes above
              # 3. smoke.sh       — end-to-end, real blackout / anti-sleep paths
 ```
 
@@ -83,6 +83,16 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.lidkeep.bar.plist
 **The one rule:** `失败` (failures) must be `0`. Skips are fine (they are
 environment-gated). Don't silence a failure by loosening the assertion — fix the
 code or the test.
+
+**A check that cannot fail is worse than no check**, because it reports green.
+`regress.sh` therefore opens with a guard that scans the script for `$VAR`
+immediately followed by a non-ASCII byte: `/bin/sh` on macOS is bash 3.2, which
+reads `$VAR）` as a variable named `VAR）`. Under `set -u` that aborts the run;
+without it the variable silently expands to nothing and the assertion passes for
+the wrong reason. Keep that guard **first** — a script that dies partway never
+reaches a guard placed further down. `smoke.sh` follows the same principle for
+the environment: it pins `LK_SIMULATE_BATTERY`, so a low real battery can't make
+a passing build look broken.
 
 ## Localization
 

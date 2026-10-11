@@ -14,7 +14,6 @@ import Foundation
 import CoreGraphics
 import AppKit
 import Carbon.HIToolbox
-import IOKit
 import Darwin
 
 // MARK: - 路径
@@ -103,27 +102,11 @@ func printPlans(_ c: Config) {
 
 // loadConfig() / saveConfig() / updateConfig() 见 Sources/Shared/Config.swift
 
-// MARK: - 内屏亮度（合盖熄屏专用，只动内屏，不碰外接屏）
+// MARK: - 内屏亮度
 //
-// 合盖熄屏绝不能用 setBrightness(0)：那会把外接显示器也熄掉，而外接场景
-// （clamshell 模式）下用户可能正盯着外接屏工作。只操作内建显示器。
-func builtinDisplays() -> [CGDirectDisplayID] {
-    onlineDisplays().filter { CGDisplayIsBuiltin($0) != 0 }
-}
-
-@discardableResult
-func setBuiltinBrightness(_ v: Float) -> Bool {
-    var ok = false
-    for id in builtinDisplays() { if setOneBrightness(id, v) { ok = true } }
-    return ok
-}
-
-func builtinBrightness() -> Float {
-    guard let id = builtinDisplays().first,
-          let h = dsHandle, let p = dlsym(h, "DisplayServicesGetBrightness") else { return -1 }
-    var v: Float = -1
-    return unsafeBitCast(p, to: DSGet.self)(id, &v) == 0 ? v : -1
-}
+// builtinDisplays / setBuiltinBrightness / builtinBrightness 已移到
+// Sources/Shared/SystemState.swift —— Bar 侧消费「待恢复亮度」时用的是同一份实现，
+// 分开写会出现「守护按内屏恢复、App 按全屏恢复」这类只有外接屏用户才撞得上的差异。
 
 // MARK: - 用户通知（osascript，免授权）
 //
@@ -148,115 +131,10 @@ func notify(_ msg: String, key: String? = nil, window: TimeInterval = notifyWind
     _ = runCapture("/usr/bin/osascript", ["-e", "display notification \"\(safe)\" with title \"LidKeep\""])
 }
 
-// MARK: - 合盖检测（SMC MSLD 键）
+// MARK: - 合盖检测
 //
-// 为什么需要它：pmset disablesleep 只阻止「睡眠」这件事本身。合盖后系统不睡了，
-// 但 macOS 也不会替我们熄灭内屏背光——屏幕在包里一直亮着（v1.5.1 及之前的缺陷）。
-// 防睡眠守护必须自己知道盖子何时合上：合盖 → 熄灭内屏，开盖 → 恢复亮度。
-//
-// SMC 的 MSLD 键是固件维护的合盖状态（1=合盖，0=开盖，Asahi Linux 内核驱动
-// macsmc-hid 即读它上报 SW_LID）。结构体与调用约定照搬 exelban/stats 的
-// 实现——SMC 用户客户端的字节级布局多年来只被证明在这份定义下正确。
-struct SMCKeyData_t {
-    struct vers_t {
-        var major: CUnsignedChar = 0
-        var minor: CUnsignedChar = 0
-        var build: CUnsignedChar = 0
-        var reserved: CUnsignedChar = 0
-        var release: CUnsignedShort = 0
-    }
-    struct LimitData_t {
-        var version: UInt16 = 0
-        var length: UInt16 = 0
-        var cpuPLimit: UInt32 = 0
-        var gpuPLimit: UInt32 = 0
-        var memPLimit: UInt32 = 0
-    }
-    struct keyInfo_t {
-        var dataSize: IOByteCount32 = 0
-        var dataType: UInt32 = 0
-        var dataAttributes: UInt8 = 0
-    }
-    var key: UInt32 = 0
-    var vers = vers_t()
-    var pLimitData = LimitData_t()
-    var keyInfo = keyInfo_t()
-    var padding: UInt16 = 0
-    var result: UInt8 = 0
-    var status: UInt8 = 0
-    var data8: UInt8 = 0
-    var data32: UInt32 = 0
-    var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
-                UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) =
-               (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-}
-
-final class SMCLid {
-    private var conn: io_connect_t = 0
-    private(set) var opened = false
-
-    /// 连接 AppleSMC。失败（台式机 / 虚拟机 / SMC 不可见）不致命，调用方降级即可。
-    func open() -> Bool {
-        guard !opened else { return true }
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSMC"), &iterator) == kIOReturnSuccess else { return false }
-        let device = IOIteratorNext(iterator)
-        IOObjectRelease(iterator)
-        guard device != 0 else { return false }
-        defer { IOObjectRelease(device) }
-        guard IOServiceOpen(device, mach_task_self_, 0, &conn) == kIOReturnSuccess else { return false }
-        opened = true
-        return true
-    }
-
-    func close() {
-        guard opened else { return }
-        IOServiceClose(conn)
-        conn = 0
-        opened = false
-    }
-
-    deinit { close() }
-
-    private func call(_ input: inout SMCKeyData_t, _ output: inout SMCKeyData_t) -> kern_return_t {
-        var outputSize = MemoryLayout<SMCKeyData_t>.stride
-        return withUnsafeMutablePointer(to: &input) { ip in
-            withUnsafeMutablePointer(to: &output) { op in
-                IOConnectCallStructMethod(conn, 2, ip, MemoryLayout<SMCKeyData_t>.stride, op, &outputSize)
-            }
-        }
-    }
-
-    /// 读 1 字节 SMC 键。返回 nil = 键不存在 / SMC 不响应。
-    private func readKeyByte(_ name: String) -> UInt8? {
-        guard name.utf8.count == 4 else { return nil }
-        var input = SMCKeyData_t()
-        var output = SMCKeyData_t()
-        input.key = name.utf8.reduce(0) { $0 << 8 | UInt32($1) }
-        input.data8 = 9                              // SMC_CMD_READ_KEYINFO
-        guard call(&input, &output) == kIOReturnSuccess, output.keyInfo.dataSize > 0 else { return nil }
-        input.keyInfo.dataSize = output.keyInfo.dataSize
-        input.data8 = 5                              // SMC_CMD_READ_BYTES
-        guard call(&input, &output) == kIOReturnSuccess else { return nil }
-        return output.bytes.0
-    }
-
-    /// 合盖状态：true = 已合盖。nil = 本机无法检测（台式机 / 虚拟机属正常）。
-    ///
-    /// 测试钩子：LK_SIMULATE_LID_CLOSED=1/0 强行指定合盖状态。
-    /// 仅供冒烟测试在「盖子无法物理开合」的环境里驱动熄屏/恢复路径，正式使用不读取。
-    func lidClosed() -> Bool? {
-        if let sim = ProcessInfo.processInfo.environment["LK_SIMULATE_LID_CLOSED"] {
-            let v = sim.lowercased()
-            return v == "1" || v == "yes" || v == "true" || v == "closed"
-        }
-        guard opened, let v = readKeyByte("MSLD") else { return nil }
-        return v == 1
-    }
-}
+// SMCLid / SMCKeyData_t 已移到 Sources/Shared/SMC.swift：Bar 侧判断
+// 「待恢复亮度标记能不能消费」时同样要读 MSLD，两端各留一份迟早分叉。
 
 // MARK: - 提权助手（防睡眠 Level 2：覆盖电池与合盖）
 //
@@ -701,12 +579,15 @@ func uninstallHelperScript() -> String {
 
 var nosleepStopFlag = false   // 信号处理只置位，收尾在主循环做（AppKit 下 GCD 交付不可靠）
 
-func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool) -> Never {
+func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: TimeInterval?) -> Never {
     // 单实例守卫，必须放在最前面、且在写 pid 之前：
     // 两个守护并存 = 后者覆盖前者的 pid = 前者永远关不掉、永久持有防睡眠断言。
     // 放在这里而不是只放在 spawnNosleepDaemon，是因为守护也可能被直接拉起。
     // 宽限期取 3s：父进程在等我们写 pid，收尾拖太久会让它误判「启动失败」。
     _ = takeOverStaleDaemons(graceful: 3.0)
+    // 新守护 = 新的合盖周期：清掉上一轮「超时已放开」的交接标记。
+    // 不清的话，用户重新开启「合盖不睡」后，巡检仍会被那个残留标记挡住。
+    clearLidTimeoutFired()
     let cfg = loadConfig()
     let myPid = ProcessInfo.processInfo.processIdentifier
     var systemOn = false
@@ -726,6 +607,32 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool) -> Never {
     var lidFailStreak = 0           // SMC 连续读取失败次数（用于避免刷屏）
     var lidPinTimer: Timer?
     var lidWakeObserver: NSObjectProtocol?
+    var lidClosedSince: Date?       // 本次合盖的起始时刻：合盖超时**从这里**起算
+    var lidOnCommandFired = false   // 本次合盖周期是否已执行过 lidOnCommand（保证与 off 成对）
+
+    /// 以当前用户权限执行用户在配置里写的合盖命令。
+    ///
+    /// 三处刻意为之：
+    ///   * 经 `/bin/sh -c` 执行，命令作为**单个** argv 传入，不会被外层再解析一遍；
+    ///   * 显式补 PATH —— 守护由 App 拉起，继承来的 PATH 未必含 /opt/homebrew/bin，
+    ///     用户写的 `ollama stop` 这类命令会「明明装了却找不到」；
+    ///   * 丢掉 LIDKEEP_QUIET，那是本程序自己的开关，不该泄漏进用户的命令环境。
+    ///
+    /// 30 秒上限：命令卡住不能把守护的主循环一起拖住 —— 那个循环还管着电量守卫与熄屏。
+    /// 命令以用户权限运行，与用户自己在终端敲一条等价；绝不流经提权助手。
+    func runLidCommand(_ cmd: String, phase: String) {
+        let c = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !c.isEmpty else { return }
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env.removeValue(forKey: "LIDKEEP_QUIET")
+        let st = sh("/bin/sh", ["-c", c], timeout: 30, env: env)
+        if st == -1 {
+            log("lid: \(phase)命令超过 30 秒未结束，已终止：\(c)")
+        } else {
+            log("lid: \(phase)命令已执行 exit=\(st)：\(c)")
+        }
+    }
 
     /// 读合盖状态，并在连接失效时自愈重连一次。
     ///
@@ -765,28 +672,70 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool) -> Never {
         guard lidMonitorOn, !stopped else { return }
         guard let closed = lidClosedHealing() else { return }
         if closed {
+            // 合盖时刻与「要不要熄屏」无关：合盖超时从它起算，所以它记在熄屏判断之前。
+            // 用户关掉熄屏只是不要动屏幕，不是不要合盖超时与合盖命令这两件事。
+            if lidClosedSince == nil { lidClosedSince = Date() }
             lidCloseStreak += 1
-            guard lidCloseStreak >= 2 || immediate, !lidDimmed else { return }
-            let cur = builtinBrightness()
-            lidSaved = cur > 0.001 ? cur : 0.5
-            if setBuiltinBrightness(0.0) {
-                lidDimmed = true
-                log((L("lid: 检测到合盖，内屏已熄灭（原亮度 ") + "\(lidSaved)" + L("，机器保持运行；外接屏不受影响）")))
-                let p = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
-                    if lidDimmed { setBuiltinBrightness(0.0) }   // 压制环境光自动亮度
+
+            // 先熄屏，再跑用户的命令 —— 顺序不能反。sh() 是阻塞调用，命令最多占满
+            // 30 秒上限，它跑的时候这个主循环（连同 2 秒一次的压制环境光定时器）
+            // 全都停着。若把命令放在前面，「盖子已经合上」到「屏幕真的黑」之间就会
+            // 多出整段命令执行时间，用户看到的是盖着盖子还亮着屏 —— 正是这个功能
+            // 要消灭的那一幕。
+            var screenSettled = !blackoutOn || lidDimmed
+            if blackoutOn, !lidDimmed, (lidCloseStreak >= 2 || immediate) {
+                let cur = builtinBrightness()
+                lidSaved = cur > 0.001 ? cur : 0.5
+                if setBuiltinBrightness(0.0) {
+                    lidDimmed = true
+                    log((L("lid: 检测到合盖，内屏已熄灭（原亮度 ") + "\(lidSaved)" + L("，机器保持运行；外接屏不受影响）")))
+                    let p = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+                        if lidDimmed { setBuiltinBrightness(0.0) }   // 压制环境光自动亮度
+                    }
+                    RunLoop.main.add(p, forMode: .common)
+                    lidPinTimer = p
+                } else {
+                    log(L("lid: 已合盖但内屏亮度设置失败（DisplayServices 不可用？），本机屏幕将继续点亮"))
                 }
-                RunLoop.main.add(p, forMode: .common)
-                lidPinTimer = p
-            } else {
-                log(L("lid: 已合盖但内屏亮度设置失败（DisplayServices 不可用？），本机屏幕将继续点亮"))
+                // 试过就算数：熄屏失败也不该把用户的命令永远压着不发，那会变成
+                // 「命令时灵时不灵」——比晚几秒执行难查得多。
+                screenSettled = true
+            }
+            if screenSettled, !lidOnCommandFired {
+                lidOnCommandFired = true
+                runLidCommand(loadConfig().lidOnCommand, phase: L("合盖"))
             }
         } else {
             lidCloseStreak = 0
-            guard lidDimmed else { return }
-            lidDimmed = false
-            log((L("lid: 检测到开盖，恢复内屏亮度 ") + "\(lidSaved)"))
-            lidRestoreBrightness(L("lid: 错误：内屏亮度恢复失败，请手动调整亮度"))
+            // 用局部变量记住「上一轮确实处于合盖」，而不是看 lidDimmed：
+            // 关掉熄屏时 lidDimmed 恒为 false，靠它会漏掉 off 命令的执行。
+            let wasClosed = lidClosedSince != nil
+            lidClosedSince = nil
+            if lidDimmed {
+                lidDimmed = false
+                log((L("lid: 检测到开盖，恢复内屏亮度 ") + "\(lidSaved)"))
+                lidRestoreBrightness(L("lid: 错误：内屏亮度恢复失败，请手动调整亮度"))
+            }
+            if wasClosed, lidOnCommandFired {
+                lidOnCommandFired = false
+                runLidCommand(loadConfig().lidOffCommand, phase: L("开盖"))
+            }
         }
+    }
+
+    /// 合盖超时：**从合盖那一刻**起算（见 lidClosedSince 的赋值处）。
+    /// 到点主动放开，让 Mac 回到默认睡眠行为 —— 这是「合盖保持唤醒忘了关，
+    /// 机器在包里跑一整夜」的唯一兜底。
+    func checkLidTimeout() {
+        guard !stopped, let t = lidTimeout, t > 0, let since = lidClosedSince else { return }
+        guard Date().timeIntervalSince(since) >= t else { return }
+        let m = (L("合盖已满 ") + timeoutText(t) + L(" 秒，自动放开让 Mac 睡眠"))
+        log(m)
+        // 落交接标记：巡检发现「方案要求合盖不睡、守护却没跑」会在 15 秒内重拉，
+        // 不挡的话这次放开会被当场撤销，用户看到的是「设了时限却从不生效」。
+        markLidTimeoutFired()
+        stop(m, notifyUser: true)
+        exit(0)
     }
 
     func stop(_ reason: String, notifyUser: Bool) {
@@ -803,12 +752,27 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool) -> Never {
                 log(L("nosleep: 已复位 disablesleep=0"))
             }
         }
-        // 守护退出时若内屏还处于合盖熄灭状态，必须先恢复亮度再走，
-        // 否则用户开盖后屏幕是黑的，而能负责恢复的进程已经不在了
+        // 守护退出时内屏若还处于合盖熄灭状态，**不能**照旧把亮度调回去：
+        // 盖子还合着，恢复亮度等于点亮一块合着的内屏。若系统又因第三方防睡眠断言
+        // （远控软件、互联服务很常见）无法入睡，这一亮就是整夜 —— 本机实测踩到过。
+        // 于是把目标亮度落盘，交给下一个 LidKeep 进程在确认开盖后恢复。
         if lidDimmed {
             lidDimmed = false
-            log((L("lid: 守护退出，恢复内屏亮度 ") + "\(lidSaved)"))
-            lidRestoreBrightness(L("lid: 错误：退出时内屏亮度恢复失败，请手动调整亮度"))
+            lidClosedSince = nil
+            if lidClosedHealing() == true {
+                lidPinTimer?.invalidate(); lidPinTimer = nil
+                writePendingBrightness(lidSaved)
+                log((L("lid: 守护退出时仍处合盖，内屏保持熄灭（待恢复亮度 ") + "\(lidSaved)" + L(" 已留给 App 在开盖后恢复）")))
+            } else {
+                log((L("lid: 守护退出，恢复内屏亮度 ") + "\(lidSaved)"))
+                lidRestoreBrightness(L("lid: 错误：退出时内屏亮度恢复失败，请手动调整亮度"))
+            }
+        }
+        // 成对收尾：本次合盖周期若执行过 lidOnCommand，退出时必须把 off 那条跑掉，
+        // 否则用户用来「合盖暂停、开盖恢复」的成对命令会缺一半（实测就是机器一直不睡）。
+        if lidOnCommandFired {
+            lidOnCommandFired = false
+            runLidCommand(loadConfig().lidOffCommand, phase: L("停止"))
         }
         if let ob = lidWakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(ob)
@@ -863,11 +827,14 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool) -> Never {
     // 「合盖后黑屏」是独立开关：关掉时机器照样不睡，只是不再主动熄屏
     // （个别机型熄屏后亮度回不来，这条就是退路）。
     let blackoutOn = loadConfig().lidBlackout
-    if !blackoutOn && !simLid {
-        log(L("lid: 设置中已关闭「合盖时熄灭内屏」，本次只保持机器运行，不干预屏幕亮度"))
-        lidSMC.close()
-    } else if lidSMC.open(), lidSMC.lidClosed() != nil {
+    if lidSMC.open(), lidSMC.lidClosed() != nil {
         lidMonitorOn = true
+        // 熄屏关掉不等于合盖检测关掉：合盖时刻还要喂给合盖命令与合盖超时。
+        // 早先这里在 !blackoutOn 时直接 close() 掉 SMC，等于用户一关熄屏，
+        // 就顺带把「合盖执行命令」和「合盖超时兜底」一起废掉了。
+        if !blackoutOn {
+            log(L("lid: 已关闭「合盖时熄灭内屏」，只记录合盖时刻（合盖命令与超时照常生效），不干预屏幕亮度"))
+        }
         let nowClosed = lidSMC.lidClosed() == true
         log((L("lid: SMC 合盖检测已启用（当前：") + "\(nowClosed ? L("已合盖") : L("开盖"))" + L("）")))
         if nowClosed {
@@ -901,6 +868,7 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool) -> Never {
     let poll = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
         if nosleepStopFlag { stop(L("收到退出信号"), notifyUser: false); exit(0) }
         checkLid()
+        checkLidTimeout()
     }
     RunLoop.main.add(poll, forMode: .common)
 
@@ -954,10 +922,13 @@ func clearLidAwake(touchPlan: Bool = true) {
 
 /// fork 自身启动 nosleep-daemon 并等待确认（stdio 必须全部丢弃，
 /// 否则继承父进程管道会让父进程退出后子进程写失败）。
-func spawnNosleepDaemon(wantSystem: Bool, timeout: TimeInterval?) -> (pid: Int32, info: NosleepInfo)? {
+func spawnNosleepDaemon(wantSystem: Bool, timeout: TimeInterval?, lidTimeout: TimeInterval?) -> (pid: Int32, info: NosleepInfo)? {
     var a = ["nosleep-daemon"]
     if wantSystem { a.append("--system") }
     if let t = timeout { a += ["--timeout", String(t)] }
+    // 合盖超时走独立参数：它与 --timeout（守护总时长）语义不同，混用会让
+    // 「接电源先起守护、几小时后才合盖」的场景把时限提前耗尽。
+    if let t = lidTimeout, t > 0 { a += ["--lid-timeout", String(t)] }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exePath)
     p.arguments = a
@@ -1452,6 +1423,11 @@ if ["config", "plan", "off", "on", "toggle", "daemon", "service", "nosleep"].con
     cleanConfigTempFiles()
 }
 
+// 合盖守护退出时若盖子还合着，会把待恢复亮度落盘（见 SystemState.swift）。
+// 这里在每次命令启动时顺手消费一次：只要此刻已开盖就恢复，不必等 App 恰好巡检到。
+// 放在最外层而不是塞进某个子命令里 —— 需要消费它的时机与用户敲的是哪条命令无关。
+if consumePendingBrightness() { log(L("lid: 已恢复上次合盖退出时保留的内屏亮度")) }
+
 /// 用 launchctl print 探测指定 label 是否已注册（退出码 0 = 已注册）
 func runProbe(_ label: String) -> Bool {
     let r = Process()
@@ -1738,10 +1714,11 @@ func runDoctor() -> Int32 {
 let valueOptionsConfig: Set<String> = [
     "--key", "--timeout", "--mods", "--restore", "--battery",
     "--battery-action", "--hotkey", "--lang",
+    "--lid-timeout", "--lid-on", "--lid-off",
 ]
 let valueOptionsPlan: Set<String> = ["--keep-awake", "--display-on", "--lid"]
 let valueOptionsDaemon: Set<String> = ["--key", "--timeout"]
-let valueOptionsNosleep: Set<String> = ["--timeout"]
+let valueOptionsNosleep: Set<String> = ["--timeout", "--lid-timeout"]
 
 /// 未知参数的统一拒绝。
 ///
@@ -1894,6 +1871,7 @@ case "service":
 case "nosleep-daemon":
     var wantSystem = false
     var nsTimeout: TimeInterval? = nil
+    var nsLidTimeout: TimeInterval? = nil
     rejectMissingValue(args, from: 2, options: valueOptionsNosleep)
     var i = 2
     while i < args.count {
@@ -1905,10 +1883,17 @@ case "nosleep-daemon":
             }
             nsTimeout = t > 0 ? t : nil; i += 2
         }
-        else if args[i].hasPrefix("-") { rejectUnknownOption(args[i], cmd: "nosleep-daemon", ["--system", "--timeout"]) }
+        else if args[i] == "--lid-timeout", i + 1 < args.count {
+            guard let t = parseTimeoutArg(args[i + 1]) else {
+                FileHandle.standardError.write((L("nosleep-daemon: --lid-timeout 取值非法: ") + "\(args[i + 1])" + "\n").data(using: .utf8)!)
+                exit(1)
+            }
+            nsLidTimeout = t > 0 ? t : nil; i += 2
+        }
+        else if args[i].hasPrefix("-") { rejectUnknownOption(args[i], cmd: "nosleep-daemon", ["--system", "--timeout", "--lid-timeout"]) }
         else { i += 1 }
     }
-    runNosleepDaemon(timeout: nsTimeout, wantSystem: wantSystem)
+    runNosleepDaemon(timeout: nsTimeout, wantSystem: wantSystem, lidTimeout: nsLidTimeout)
 
 case "nosleep":
     let sub = args.count > 2 ? args[2] : "status"
@@ -1921,6 +1906,7 @@ case "nosleep":
         // `--timeout abc` 的校验当年也被同一个短路吃掉过（守护在跑就完全不校验）。
         var wantSystem = false
         var nsTimeout: TimeInterval? = nil
+        var nsLidTimeout: TimeInterval? = nil
         rejectMissingValue(args, from: 3, options: valueOptionsNosleep)
         var i = 3
         while i < args.count {
@@ -1933,7 +1919,13 @@ case "nosleep":
                 }
                 nsTimeout = t > 0 ? t : nil; i += 2
             }
-            else if args[i].hasPrefix("-") { rejectUnknownOption(args[i], cmd: "nosleep on", ["--system", "--timeout"]) }
+            else if args[i] == "--lid-timeout", i + 1 < args.count {
+                guard let t = parseTimeoutArg(args[i + 1]) else {
+                    print((L("错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ") + "\(args[i + 1])")); exit(1)
+                }
+                nsLidTimeout = t > 0 ? t : nil; i += 2
+            }
+            else if args[i].hasPrefix("-") { rejectUnknownOption(args[i], cmd: "nosleep on", ["--system", "--timeout", "--lid-timeout"]) }
             else { i += 1 }
         }
         recoverStaleNosleep()
@@ -1974,12 +1966,17 @@ case "nosleep":
             print(L("      一键安装：`lidkeep nosleep setup`（会弹系统密码框）"))
             wantSystem = false
         }
-        if let (pid, info) = spawnNosleepDaemon(wantSystem: wantSystem, timeout: nsTimeout) {
+        // 未显式指定 --lid-timeout 时取配置里的值：菜单栏 App 正是用
+        // `nosleep on --system` 拉起守护的，从配置读能让「合盖超时」对 App 与 CLI
+        // 同时生效，不必依赖每个调用方都记得带上这个参数。
+        let effectiveLidTimeout = nsLidTimeout ?? (cfg.lidTimeout > 0 ? cfg.lidTimeout : nil)
+        if let (pid, info) = spawnNosleepDaemon(wantSystem: wantSystem, timeout: nsTimeout, lidTimeout: effectiveLidTimeout) {
             print((L("防睡眠已开启 pid=") + "\(pid)"))
             print((L("  层级: ") + "\(info.level == "system" ? L("系统级（含电池与合盖）") : L("进程级（仅电源适配器）"))"))
             let b = batteryStatus()
             print((L("  电源: ") + "\(b.onBattery ? (L("电池 ") + "\(b.percent)" + "%") : L("电源适配器"))"))
             if let t = nsTimeout { print((L("  时长: ") + "\(Int(t))" + L(" 秒后自动停止"))) }
+            if let t = effectiveLidTimeout { print((L("  合盖超时: ") + "\(Int(t))" + L(" 秒后自动放开"))) }
             print(L("  关闭: lidkeep nosleep off"))
         } else {
             print((L("已启动但未确认，请查看 ") + "\(logPath)"))
@@ -2030,7 +2027,8 @@ case "nosleep":
             }
             if !skipForBattery {
                 print(L("③ 立即开启系统级防睡眠…"))
-                if let (pid, info) = spawnNosleepDaemon(wantSystem: true, timeout: nil) {
+                if let (pid, info) = spawnNosleepDaemon(wantSystem: true, timeout: nil,
+                                                        lidTimeout: sc.lidTimeout > 0 ? sc.lidTimeout : nil) {
                     print((L("   已开启 pid=") + "\(pid)" + L("，层级: ") + "\(info.level == "system" ? L("系统级（含电池与合盖）") : L("进程级（仅电源适配器）"))"))
                 } else {
                     print((L("   启动未确认，请查看 ") + "\(logPath)"))
@@ -2329,6 +2327,19 @@ case "config":
             }
             i += 2
         }
+        else if args[i] == "--lid-timeout", i + 1 < args.count {
+            // 与 --timeout 同一个夹紧函数：0 表示不限，非法值一律报错而不是当成不限。
+            guard let t = parseTimeoutArg(args[i + 1]) else {
+                print((L("错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ") + "\(args[i + 1])")); exit(1)
+            }
+            c.lidTimeout = t; i += 2
+        }
+        else if args[i] == "--lid-on", i + 1 < args.count {
+            c.lidOnCommand = args[i + 1]; i += 2
+        }
+        else if args[i] == "--lid-off", i + 1 < args.count {
+            c.lidOffCommand = args[i + 1]; i += 2
+        }
         else if args[i] == "--hotkey", i + 1 < args.count {
             let v = args[i + 1].lowercased()
             guard ["on", "off", "true", "false"].contains(v) else {
@@ -2360,7 +2371,8 @@ case "config":
             rejectUnknownOption(args[i], cmd: "config",
                                 ["--key", "--mods", "--timeout", "--restore", "--battery",
                                  "--battery-action", "--hotkey", "--auto-nosleep",
-                                 "--no-auto-nosleep", "--lang", "--reset"])
+                                 "--no-auto-nosleep", "--lang", "--reset",
+                                 "--lid-timeout", "--lid-on", "--lid-off"])
         }
         else { i += 1 }
     }
@@ -2387,6 +2399,9 @@ case "config":
     print((L("  全局热键: ") + "\(c.hotkeyEnabled ? L("启用") : L("停用（只能从菜单栏点击）"))"))
     print((L("  关屏联动防睡眠: ") + "\(c.autoNosleep ? L("开（黑屏期间阻止系统睡眠，恢复显示时自动复位）") : L("关"))"))
     printPlans(c)
+    print((L("  合盖超时: ") + (c.lidTimeout > 0 ? timeoutText(c.lidTimeout) + L(" 秒") : L("不限"))))
+    if !c.lidOnCommand.isEmpty { print((L("  合盖执行: ") + c.lidOnCommand)) }
+    if !c.lidOffCommand.isEmpty { print((L("  开盖执行: ") + c.lidOffCommand)) }
     print((L("  界面语言: ") + L10n.displayName(c.lang) + L("（--lang ") + L10n.langList + L("）")))
     print(L("  修改: lidkeep config --key 11 --mods ctrl,alt,cmd --timeout 43200 --battery 20 --restore original --auto-nosleep"))
 
