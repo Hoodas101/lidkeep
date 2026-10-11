@@ -185,7 +185,12 @@ $B config --battery "$orig" --battery-action "$orig_act" --hotkey "$orig_hk" >/d
 # 两套方案被抹掉任意一个，就等于退回单一的全局设置。
 plan_field() { [ -f "$CFG" ] || return 0; tr -d ' \n\t' < "$CFG" 2>/dev/null | grep -o "\"$1\":{[^}]*}" | head -1 | sed "s/\"$1\"://"; }
 lid_of()  { plan_field "$1" | grep -o '"lid":"[a-z]*"'        | sed 's/.*://;s/"//g'; }
-# 注意用 grep -E：BSD grep 的 BRE 不支持 \| 交替（实测取到空值，会把 keepAwake 误判为 false）
+# 注意用 grep -E：`\|` 交替**不在 POSIX BRE 里**，只有 GNU grep / BSD grep 这类完整实现
+# 才支持。换一个精简实现（busybox / toybox，或 PATH 里排在前面的某个 shim）就会**静默**
+# 匹配 0 行、rc=1 —— 于是 keepAwake 被当成 false，判据失真却不报任何错。本机实测踩到过。
+# 原来这条注释把原因写成「BSD grep 不支持」，归因是错的：本机 /usr/bin/grep 是
+# BSD grep 2.6.0，`\|` 工作正常；出问题的是 PATH 里排在它前面的替代实现。
+# 结论不变（一律 `grep -E`），但别照着旧归因把 `-E` 去掉。
 ka_of()   { plan_field "$1" | grep -oE '"keepAwake":(true|false)' | sed 's/.*://'; }
 ac_lid=$(lid_of planAC)
 ac_ka=$(ka_of planAC)
