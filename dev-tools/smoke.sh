@@ -43,9 +43,17 @@ pass=0; fail=0; skip=0
 # 半途中断时也能被收走，不会留一个 60 秒的 sleep 挂在系统里。
 DECOY_PIDS=""
 
-# 这份 config.json 是用户真实在用的。测试会改方案、改电量下限（`nosleep off` 还会
-# 清掉当前电源那套的合盖项），跑完必须原样放回去 —— 否则「跑一次 make test，
-# 自己的设置就没了」，真实踩过，用户只会觉得莫名其妙。
+# 这份 config.json 是用户真实在用的。测试会改方案、改电量下限，跑完必须原样放回去
+# —— 否则「跑一次 make test，自己的设置就没了」，真实踩过，用户只会觉得莫名其妙。
+#
+# 但**光靠还原是不够的**：`nosleep off` 默认会把当前电源那套的合盖项归位成 sleep
+# （那是给「用户亲手敲 off」准备的语义），而常驻 App 会在 15 秒内检测到这次「外部
+# 改动配置」，据此停掉合盖守护并把 lidAwake 写成 false —— 这一串反应**可能晚于**
+# 本脚本的还原，于是还原之后配置仍是不一致的。实测：一次验证跑完，planAC.lid 从
+# nothing 变成 sleep、lidAwake 从 true 变成 false，用户设的合盖保护就这么没了。
+# 所以下面每一处 nosleep off 都必须带 --no-touch-plan --no-persist：
+# 测试要的只是「清场」，不是「改用户的方案」。这条约束在源码里早有断言
+# （见 regress.sh 的「降级回滚的 nosleep off 带 --no-touch-plan」），脚本自己却漏了。
 cp "$CFG" /tmp/bs_cfg_user_backup.json 2>/dev/null || true
 
 # 清场 + 兜底还原。
@@ -259,10 +267,20 @@ fi
 # 防睡眠同样要拦：低于下限还去开防睡眠，就是把「包里放电到关机」这条路铺平。
 # 必须先清掉已有守护——`nosleep on` 见守护在跑会直接 exit 0，那样测到的是「已在运行」
 # 而不是「被下限拦住」，断言会随上一个用例的残留状态飘（实测飘过一次）。
-"$B" nosleep off >/dev/null 2>&1
-sleep 1
-LK_SIMULATE_BATTERY="10,batt,discharging" "$B" nosleep on >/dev/null 2>&1
-[ $? -ne 0 ] && ok "低电量时拒绝开启防睡眠" || bad "低电量未拒绝防睡眠"
+#
+# 而 App 常驻时**清不掉**：它的巡检发现「方案要求合盖不睡、守护却没跑」就会在
+# 15 秒内把它拉回来，本用例这 1.5 秒的窗口里随时可能撞上，于是 `nosleep on`
+# 见到那个刚被拉起的守护、直接 exit 0，断言红成「低电量未拒绝防睡眠」——
+# 而电量守卫本身是好的（手工复现：rc=1「电量 10% 低于下限 80%」）。
+# 一个会随宿主状态随机飘红的用例比没有用例更糟，所以这里与【5】【8】同样门控。
+if [ "$has_service" -eq 1 ]; then
+    skip_ "低电量拒绝防睡眠" "常驻 App 会巡检拉回合盖守护，nosleep on 见守护在跑会直接 exit 0"
+else
+    "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
+    sleep 1
+    LK_SIMULATE_BATTERY="10,batt,discharging" "$B" nosleep on >/dev/null 2>&1
+    [ $? -ne 0 ] && ok "低电量时拒绝开启防睡眠" || bad "低电量未拒绝防睡眠"
+fi
 
 # ---------- 5. 关屏与恢复 ----------
 echo
@@ -298,37 +316,96 @@ echo "【6】断言归属（受限环境也不许依赖 ps）"
 # （曾经走 `ps -o ppid=`，被拒后把自家断言全报成「其他持有者」，还会附一句
 # 「配置要求防睡眠，但当前没有任何断言在生效中」的自相矛盾提示）。
 # 判据来自 `lidkeep doctor`（进程内 sysctl/proc 实现），因此在本机也一样有效。
+#
+# ⚠️ 判据必须是**差分**，不能是「关掉之后一条都不剩」。
+# 本机装了 LidKeep 的人几乎总让合盖守护常驻（那正是它的用途），而守护会自己拉一个
+# caffeinate 阻止空闲睡眠 —— doctor 按亲缘关系判定，把它同样算作「本程序持有」
+# （实测：`caffeinate asserting on behalf of Process ID <守护 pid>`）。
+# 于是「关掉 keep-awake 后自有断言必须清零」在真实用户的机器上**必然报红**，而那是
+# **正确**行为。之前那版就栽在这里：本机 planAC.lid=nothing → 守护常驻 → 每次必红，
+# 而它守着的前提（测试期间没有别的自有断言）压根不成立。
+#
+# 改成差分后，守护那一条自始至终都在，落不进差集，天然被排除 —— 既不必去猜哪个 pid
+# 属于谁，也不必依赖那个不成立的前提。顺带修好了旧版的一处**空转**：旧版只看「有没有
+# 自有断言」，而守护的那条一直都在，于是开关即使真的空转也照样判绿。
 if [ "$has_service" -eq 0 ]; then
     skip_ "断言归属" "该断言由菜单栏 App 持有，需 App 常驻"
 else
+    # 只取 pid、不取整行，后面要做集合差。
+    self_assert_pids() {
+        "$B" doctor 2>/dev/null | grep "本程序持有" \
+            | sed -E 's/.*pid=([0-9]+).*/\1/' | sort -u
+    }
+
     # 文件钩子固定「接电源且健康」，否则电量低于下限时断言会被正确地拒绝
     printf '80,ac,charging' > "$SUP_DIR/_sim-battery"
-    "$B" plan --ac --keep-awake on >/dev/null 2>&1
-    sleep 4
-    got=""
-    for _ in $(seq 1 6); do
-        got=$("$B" doctor 2>/dev/null | grep "本程序持有" || true)
-        [ -n "$got" ] && break
+
+    # 取基线前先归零，并等 App 把「关」应用下去（应用方案是异步的）：连续两次采样一致
+    # 即认为稳定。不先归零就取基线的话，残留的那条会进基线，随后的差分恒为空 → 假红。
+    "$B" plan --ac --keep-awake off >/dev/null 2>&1
+    prev="?"
+    for _ in $(seq 1 8); do
+        cur=$(self_assert_pids)
+        [ "$cur" = "$prev" ] && break
+        prev="$cur"
         sleep 2
     done
-    if [ -z "$got" ]; then
-        bad "开启后 doctor 认不出任何自有断言（开关空转，或归属判定依赖了被拒的外部命令）"
-    elif echo "$got" | grep -q "DisplaySleep"; then
-        bad "自有断言里出现了 Display 类型：屏幕永远不会自动熄灭，与「息屏后保持唤醒」自相矛盾"
+    printf '%s\n' "$prev" > /tmp/bs_assert_base.txt
+
+    "$B" plan --ac --keep-awake on >/dev/null 2>&1
+    newp=""; on_out=""
+    for _ in $(seq 1 8); do
+        on_out=$("$B" doctor 2>/dev/null | grep "本程序持有")
+        printf '%s\n' "$on_out" | sed -E 's/.*pid=([0-9]+).*/\1/' | sort -u \
+            > /tmp/bs_assert_on.txt
+        # 只认真正的 pid 行。on.txt 在「doctor 一条自有断言都没报」时会是一个**空行**，
+        # 而空行不匹配基线里的 pid，会被 `grep -v` 原样放出来 → newp 变成「非空」→
+        # 断言 1 假绿（归属判定整体失效时它照样判绿，正是本用例要抓的那件事）。
+        newp=$(grep -vxF -f /tmp/bs_assert_base.txt /tmp/bs_assert_on.txt \
+            | grep -E '^[0-9]+$' | tr -d ' ' || true)
+        [ -n "$newp" ] && break
+        sleep 2
+    done
+
+    if [ -z "$newp" ]; then
+        bad "开启后 doctor 认不出新增的自有断言（开关空转，或归属判定依赖了被拒的外部命令）"
     else
-        ok "开启后能认出持有的断言，且不含 Display 类型（系统不睡、屏幕仍可自动熄灭）"
+        # DisplaySleep 只在**新增**的那几条上查：守护自带的断言与本用例无关，把它算进来
+        # 会让判据在「守护在跑 / 不在跑」两种环境下给出不同结论。
+        disp=""
+        for p in $newp; do
+            printf '%s\n' "$on_out" | grep "pid=${p} " | grep -q "DisplaySleep" && disp=1
+        done
+        if [ -n "$disp" ]; then
+            bad "自有断言里出现了 Display 类型：屏幕永远不会自动熄灭，与「息屏后保持唤醒」自相矛盾"
+        else
+            ok "开启后能认出新增的断言，且不含 Display 类型（系统不睡、屏幕仍可自动熄灭）"
+        fi
     fi
+
     "$B" plan --ac --keep-awake off >/dev/null 2>&1
-    sleep 4
-    "$B" doctor 2>/dev/null | grep -q "本程序持有" \
-        && bad "关闭后 doctor 仍认为本程序持有断言" || ok "关闭后断言随之解除"
+    printf '%s\n' "$newp" > /tmp/bs_assert_new.txt
+    left=""
+    for _ in $(seq 1 8); do
+        self_assert_pids > /tmp/bs_assert_off.txt
+        left=$(grep -xF -f /tmp/bs_assert_new.txt /tmp/bs_assert_off.txt | tr -d ' ' || true)
+        [ -z "$left" ] && break
+        sleep 2
+    done
+    if [ -z "$newp" ]; then
+        skip_ "关闭后断言随之解除" "上一步没认出新增断言，无从判断是否解除"
+    elif [ -z "$left" ]; then
+        ok "关闭后新增的断言随之解除（pid 文件与断言一起消失）"
+    else
+        bad "关闭后断言仍在本程序名下 pid=${left}（pid 文件删了、断言没解除）"
+    fi
     rm -f "$SUP_DIR/_sim-battery"
 fi
 
 # ---------- 7. 防睡眠启停 ----------
 echo
 echo "【7】防睡眠启停与超时自停"
-"$B" nosleep off >/dev/null 2>&1
+"$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
 "$B" nosleep on --timeout 2 >/dev/null 2>&1
 sleep 0.6
 if "$B" nosleep status 2>/dev/null | grep -q "已开启"; then
@@ -361,7 +438,7 @@ if [ "$bright_ok" -eq 0 ]; then
 elif [ "$has_service" -eq 1 ]; then
     skip_ "合盖熄屏" "菜单栏 App 常驻中，避免熄灭用户屏幕"
 else
-    "$B" nosleep off >/dev/null 2>&1
+    "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
     n0=$(wc -l < "$log_file" 2>/dev/null || echo 0)
     # --timeout 8 兜底：即使断言失败守护也会自停，不留黑屏
     LK_SIMULATE_LID_CLOSED=1 "$B" nosleep on --timeout 8 >/dev/null 2>&1
@@ -373,17 +450,94 @@ else
     fi
     mid=$("$B" bright 2>/dev/null | awk '{print $NF}')
     [ "$mid" = "0.0" ] && ok "合盖期间内屏亮度为 0" || bad "合盖期间亮度=${mid}"
-    # 守护退出（此处为超时自停）必须恢复亮度——不留黑屏残局
+    # 守护退出（此处为超时自停）必须**把亮度交接出去**，不留黑屏残局。
+    #
+    # 判据是「待恢复亮度」而不是「恢复内屏亮度」—— 这一条是本用例曾经的自相矛盾：
+    # 它用 LK_SIMULATE_LID_CLOSED=1 让守护**始终认为盖子合着**（该钩子无条件覆盖真实
+    # SMC，见 SMC.swift），而合盖下 stop() 是**故意不直接恢复**亮度的（恢复等于点亮
+    # 一块合着的内屏，那正是本机制要防的事），只把目标亮度落盘交给下一个进程。
+    # 旧判据 grep 的「恢复内屏亮度」只有「退出时已开盖」才会打印，在本用例的条件下
+    # **永远不可达** —— 这条断言只要真跑到就必红，只因本机 App 常驻被 skip 才一直没暴露。
+    #
+    # 「交接真的被消费了吗」由紧随其后的 bright 读值验证：那条命令启动时会先跑
+    # consumePendingBrightness()，此处环境已无模拟变量，于是读真实 SMC 得到「开盖」，
+    # 把交接的亮度还回去 —— 打印出来的就是恢复后的值。
     sleep 7
-    if log_tail "$n0" | grep -q "恢复内屏亮度"; then
-        ok "守护停止时恢复内屏亮度"
+    if log_tail "$n0" | grep -q "待恢复亮度"; then
+        ok "守护停止时把亮度交接给后续进程（合盖下不直接点亮）"
     else
-        bad "守护停止时未见恢复记录"
+        bad "守护停止时未见亮度交接记录"
     fi
     after=$("$B" bright 2>/dev/null | awk '{print $NF}')
     # 注意：$after 后必须用 ${after} 界定——后跟全角括号会被 bash 3.2 当成变量名的一部分
     [ "$(awk -v a="$after" 'BEGIN{print (a>0.05)?"1":"0"}')" = "1" ] \
         && ok "停止后内屏亮度已恢复（${after}）" || bad "停止后内屏仍黑着（${after}）"
+fi
+
+# ---------- 8b. 合盖命令成对执行 + 测试钩子不外泄 ----------
+echo
+echo "【8b】合盖命令成对执行 + 测试钩子不外泄给用户命令"
+if [ "$has_service" -eq 1 ]; then
+    # 与【8】同样的取舍：App 常驻时它会按方案巡检并维护**它自己的**合盖守护，
+    # 我们再起一个会互相抢占（takeOverStaleDaemons 会先杀掉旧的），
+    # 既打断用户会话，测的也不是干净环境。
+    skip_ "合盖命令" "菜单栏 App 常驻中，避免与它的巡检争抢守护"
+elif [ ! -f "$CFG" ]; then
+    skip_ "合盖命令" "无配置文件（先跑一次 lidkeep 生成）"
+else
+    MARK="$SUP_DIR/_smoke-lidcmd"
+    rm -f "$MARK"
+    "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
+    # 关掉熄屏：本用例只验「命令有没有成对执行」与「子进程环境干不干净」，
+    # 不需要碰屏幕亮度 —— 于是它不像【8】那样依赖「有可用亮度接口」，
+    # 在 CI 的虚拟显示上也能真正跑起来（【8】在那里是 skip 的）。
+    #
+    # 两条命令都把「自己看到的 LK_SIMULATE_LID_CLOSED」追加进同一个文件。
+    # 这个变量是本用例的驱动钩子（内联给守护），若它泄漏进用户命令，值是 1；
+    # 清理正确时是 unset。一个文件同时验证「成对」「先后」与「不外泄」三件事。
+    python3 - "$CFG" "$MARK" <<'PYEOF'
+import json, sys
+p, mark = sys.argv[1], sys.argv[2]
+d = json.load(open(p))
+d["lidBlackout"] = False          # 不熄屏，避免留下黑屏残局
+d["lidTimeout"]  = 0              # 不要让它到点自放，off 由 --timeout 驱动
+d["lidOnCommand"]  = 'echo "on:${LK_SIMULATE_LID_CLOSED:-unset}" >> "%s"' % mark
+d["lidOffCommand"] = 'echo "off:${LK_SIMULATE_LID_CLOSED:-unset}" >> "%s"' % mark
+json.dump(d, open(p, "w"), indent=2, sort_keys=True)
+PYEOF
+    n0=$(wc -l < "$log_file" 2>/dev/null || echo 0)
+    # 前台跑：`nosleep on` 的语义是「spawn 守护 → 确认它活着 → 立即返回」，
+    # 它**不等**守护跑完（--timeout 是守护自己的寿命）。少了下面那个等待，
+    # 读到的只是「on 已执行、off 还没到」的半截标记，断言会误判成
+    # 「off 命令没执行」—— 实测踩到，而真相只是读早了。
+    LK_SIMULATE_LID_CLOSED=1 "$B" nosleep on --timeout 6 >/dev/null 2>&1
+    # 等守护真的退出。判据用 nosleep.pid：stop() 是在**执行完 off 命令之后**
+    # 才删它的，所以它一消失就说明 off 已经跑过了。
+    for _ in $(seq 1 40); do
+        [ -f "$SUP_DIR/nosleep.pid" ] || break
+        sleep 0.5
+    done
+    got=$(tr '\n' ' ' < "$MARK" 2>/dev/null)
+    rm -f "$MARK"
+    # 还原成测试前那份：后面还有【9】起的若干用例，不该带着本用例的命令配置跑。
+    [ -f /tmp/bs_cfg_user_backup.json ] && cp /tmp/bs_cfg_user_backup.json "$CFG" 2>/dev/null || true
+    case "$got" in
+        *"on:unset"*) ok "合盖时执行了 on 命令，且它看不到测试钩子" ;;
+        *"on:1"*)     bad "测试钩子泄漏进了合盖命令" "on 命令读到 LK_SIMULATE_LID_CLOSED=1（子进程环境未清理）" ;;
+        "")           bad "合盖时未执行 on 命令" "标记文件为空；日志尾部：$(log_tail "$n0" | grep '^lid' | tail -2)" ;;
+        *)            bad "on 命令的输出不符预期" "标记内容：${got}" ;;
+    esac
+    case "$got" in
+        *"off:unset"*) ok "守护退出时执行了配对的 off 命令（同样看不到钩子）" ;;
+        *"off:1"*)     bad "测试钩子泄漏进了退出命令" "off 命令读到 LK_SIMULATE_LID_CLOSED=1" ;;
+        "")            : ;;   # 空的情况上面已报过，不重复计一次失败
+        *)             bad "退出时未执行配对的 off 命令" "标记内容：${got}（合盖命令缺一半，「合盖暂停」就永远不恢复）" ;;
+    esac
+    case "$got" in
+        "on:unset off:unset "*) ok "on 在 off 之前（顺序正确）" ;;
+        "")                     : ;;
+        *)                      bad "on/off 顺序不对" "标记内容：${got}" ;;
+    esac
 fi
 
 # ---------- 9. 提权助手资产一致性 ----------
@@ -508,7 +662,7 @@ daemon_pids() {
         ps -o command= -p "$p" 2>/dev/null | grep -q "lidkeep" && echo "$p"
     done
 }
-"$B" nosleep off >/dev/null 2>&1
+"$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
 "$B" nosleep on --system >/dev/null 2>&1; sleep 2
 # 精确复现历史故障的前置条件：守护活着，但 pid 文件丢了
 # （后启动的守护覆盖它、或手滑删掉，都会造成这个状态）
@@ -520,7 +674,7 @@ n=$(daemon_pids | wc -l | tr -d ' ')
 # 再做一个孤儿（pid 文件又删掉），验证 off 能把它一起收走
 rm -f "$SUP_DIR/nosleep.pid"
 "$B" nosleep on --system >/dev/null 2>&1; sleep 3
-"$B" nosleep off >/dev/null 2>&1; sleep 1
+"$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1; sleep 1
 n=$(daemon_pids | wc -l | tr -d ' ')
 [ "$n" = "0" ] && ok "nosleep off 把 pid 文件之外的守护也收干净" \
                || bad "off 之后仍残留 $n 个守护（系统会一直不睡）"
@@ -672,7 +826,7 @@ else
     [ "$hit" = "0" ] && ok "命令行带路径字样的无关进程不被认作自家守护" \
                      || bad "诱饵被认作自家守护：doctor 误报「多个防睡眠守护并存」"
     # ② nosleep off 的清理动作必须放过它（这条是真正的误杀回归位）
-    "$B" nosleep off >/dev/null 2>&1
+    "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
     sleep 0.5
     kill -0 "$decoy" 2>/dev/null && ok "nosleep off 的清理不误杀无关进程" \
                                 || bad "无关进程被 nosleep off 误杀了（归属判定退回了按命令行子串）"

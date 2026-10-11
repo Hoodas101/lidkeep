@@ -235,8 +235,13 @@ func notifyUser(_ msg: String, key: String? = nil, window: TimeInterval = notify
 /// 带 `LIDKEEP_QUIET=1`，子进程全程不弹通知 —— 否则一次失败会同时从本进程
 /// 和它 spawn 的 CLI 各弹一条，用户看到成对出现的重复通知。
 /// 后台动作的对错一律由本进程统一呈现。
+///
+/// 除了标记「静默」，还必须**剔除所有测试钩子**（`LK_SIMULATE_*`）——
+/// 理由与完整论证见 `stripSimulationEnv`：App 是非交互的生产入口，
+/// 一旦从终端启动时继承了调试变量，守护会永远认为盖子合着且日志毫无异常。
+/// `LIDKEEP_LANG` 不在剔除之列 —— 它是用户的偏好，App 与 CLI 必须保持一致。
 func quietEnv() -> [String: String] {
-    var e = ProcessInfo.processInfo.environment
+    var e = stripSimulationEnv(ProcessInfo.processInfo.environment)
     e["LIDKEEP_QUIET"] = "1"
     return e
 }
@@ -508,9 +513,36 @@ final class ScreenController {
     /// 而毫无反应——点了没反应比报错更让人困惑。
     @discardableResult
     func reconcileLidDaemon(want: Bool, why: String, wasOurs: Bool = true, force: Bool = false) -> Bool {
+        // 「开盖即清除」：这个标记只在**盖子仍合着**时有意义。放在最前面而不是塞进
+        // want 分支里 —— 守护正好在跑时（例如用户手动起的）不会走到那个分支，
+        // 标记就会一直留到下一次方案变更才失效，而用户已经开盖了。
+        //
+        // 已知限制：这里读的是**本进程**的环境，而 App 自身若继承了 LK_SIMULATE_LID_CLOSED
+        // （用户从终端启动 App 时终端里留着调试变量），lidClosed() 会恒为「合盖」，
+        // 于是一次都清不掉 —— 标记要等 24 小时失效期到，或用户改一次方案。
+        // 不为此再加「全局钩子开关」这类新概念：触发条件是用户自己的调试场景，
+        // 影响仅限「清除被推迟」，而 quietEnv 已保证**派生的守护**不再被污染（那才是
+        // 会造成黑屏与不睡的那一半）。真要彻底解决，得让 SMCLid 能区分生产/测试进程，
+        // 那是比收益大得多的改动。
+        var timeoutFired = lidTimeoutFired()
+        if timeoutFired {
+            let smc = SMCLid()
+            if smc.open(), smc.lidClosed() == false {
+                clearLidTimeoutFired()
+                timeoutFired = false
+            }
+        }
         let running = lidDaemonPid() != nil
         if want {
             if running { return true }
+            // 自动路径不得撤销本轮「到点放开」。只挡周期巡检是不够的：插拔电源、
+            // App 启动恢复、外部改配置这些**用户没做任何动作**的路径同样会把守护拉回来，
+            // 于是用户设的「合盖满 N 分钟就放开」被无声重置，他看到的是一直不睡，
+            // 而日志里只有一次「自动放开」。判据收口在这个唯一入口上。
+            //
+            // `force: true` 不挡：那是用户主动操作（改方案 / 菜单重试），属于新意图，
+            // 重新计时是合理的。已有的 force 语义（绕过退避窗口）正好与之一致。
+            if !force, timeoutFired { return false }
             // 过热期间不拉起。必须挡在这里而不是只挡 setLidAwake：
             // 否则失败会被记成「电量/助手」原因并写入退避窗口，
             // 用户插上电、装好助手之后仍要干等一个莫名其妙的 1~10 分钟。
@@ -1268,16 +1300,9 @@ final class ScreenController {
             clearLidTimeoutFired()
             return
         }
-        // 本次合盖周期已因超时放开：开盖之前不再拉起。少了这一步，刚放开 15 秒后
-        // 守护就被重新拉起来，用户设的「合盖满 N 分钟自动放开」等于不存在。
-        if lidTimeoutFired() {
-            let smc = SMCLid()
-            if smc.open(), smc.lidClosed() == false {
-                clearLidTimeoutFired()          // 已开盖 → 清除，下一个合盖周期恢复正常
-            } else {
-                return
-            }
-        }
+        // 「本轮已因超时放开 → 开盖前不再拉起」的判据不在这里，而在
+        // reconcileLidDaemon —— 那个唯一入口同时挡住插拔电源、App 启动恢复、
+        // 外部改配置这些**自动**路径。只挡巡检的话，插一次电源就把时限重置了。
         // 上次失败的原因若已消失（插上电了 / 助手装好了），就地清掉退避、立刻重试。
         // 不这样的话用户插上电还要干等退避结束，观感就是「设置不管用」。
         //

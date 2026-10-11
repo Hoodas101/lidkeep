@@ -115,6 +115,26 @@ func sh(_ exe: String, _ a: [String], timeout: TimeInterval = 10.0, env: [String
     return p.terminationStatus
 }
 
+// MARK: - 测试钩子的边界
+
+/// 冒烟测试靠一批 `LK_SIMULATE_*` 环境变量构造物理上无法构造的状态（合盖、低电量、过热）。
+/// 它们的**读取点**散落在两端，而**派生子进程**的两处 —— App 拉起 CLI / 守护、
+/// 守护拉起用户配置的合盖命令 —— 必须把它们剔掉。
+///
+/// 钩子的设计前提是「只在测试脚本里内联设置」。一旦经由环境继承流进真实运行的守护，
+/// 后果严重且完全静默：`LK_SIMULATE_LID_CLOSED=1` 让守护**永远认为盖子合着**
+/// （该钩子无条件覆盖真实 SMC，见 SMC.swift），于是熄屏后永不恢复、合盖命令只 on 不 off，
+/// 而日志里看不出任何异常 —— 守护认为自己一切正常。
+/// 触发路径是「从终端启动 App 时终端里恰好留着调试用的变量」。
+///
+/// 按**前缀**剔除而不是枚举三个键：将来新增钩子时不必记得回来同步这张表。
+/// 先 filter 出快照再删，避免在遍历字典的过程中改动它。
+func stripSimulationEnv(_ e: [String: String]) -> [String: String] {
+    var out = e
+    for k in out.keys.filter({ $0.hasPrefix("LK_SIMULATE_") }) { out.removeValue(forKey: k) }
+    return out
+}
+
 // MARK: - 亮度读写（DisplayServices 私有框架）
 let dsHandle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW)
 typealias DSGet = @convention(c) (UInt32, UnsafeMutablePointer<Float>) -> Int32
@@ -257,12 +277,24 @@ func clearPendingBrightness() {
 ///
 /// 读不到 SMC（台式机 / 虚拟机）或仍处于合盖时**一律不消费**：判断不了盖子状态时
 /// 宁可把标记留着等下次，也不要在合盖状态下把屏幕点亮 —— 那正是本机制要防的事。
+///
+/// 首次读失败会重连一次再读。本函数几乎总在**系统唤醒之后**被调用，而 SMC 的
+/// IOService 连接恰恰在睡眠 / 唤醒后常常失效 —— 不重连的话，用户开盖那一刻的恢复
+/// 会落空，要干等下一轮（App 侧 15 秒；CLI 侧要等用户下次敲命令），
+/// 表现就是「开盖后屏幕还黑着」。守护侧的 `lidClosedHealing()` 早有这套重连，
+/// 这里缺了它是不该有的不一致：同一个「读合盖状态」的需求，不该有两套健壮性。
 @discardableResult
 func consumePendingBrightness() -> Bool {
     guard let s = try? String(contentsOfFile: pendingBrightnessFile, encoding: .utf8),
           let v = Float(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
     let lid = SMCLid()
-    guard lid.open(), let closed = lid.lidClosed(), closed == false else { return false }
+    var closed: Bool?
+    for _ in 0..<2 {
+        if lid.open(), let c = lid.lidClosed() { closed = c; break }
+        lid.close()
+    }
+    // nil = 两次都读不到 → 不消费；true = 仍合盖 → 不消费。
+    guard let isClosed = closed, isClosed == false else { return false }
     guard setBuiltinBrightness(v) else { return false }
     clearPendingBrightness()
     return true

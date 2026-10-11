@@ -612,18 +612,21 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
 
     /// 以当前用户权限执行用户在配置里写的合盖命令。
     ///
-    /// 三处刻意为之：
+    /// 四处刻意为之：
     ///   * 经 `/bin/sh -c` 执行，命令作为**单个** argv 传入，不会被外层再解析一遍；
     ///   * 显式补 PATH —— 守护由 App 拉起，继承来的 PATH 未必含 /opt/homebrew/bin，
     ///     用户写的 `ollama stop` 这类命令会「明明装了却找不到」；
-    ///   * 丢掉 LIDKEEP_QUIET，那是本程序自己的开关，不该泄漏进用户的命令环境。
+    ///   * 丢掉 LIDKEEP_QUIET，那是本程序自己的开关，不该泄漏进用户的命令环境；
+    ///   * 丢掉 LK_SIMULATE_* 测试钩子（见 stripSimulationEnv）。用户的合盖命令里
+    ///     若恰好调用了 lidkeep 自身，带着钩子会让那条命令跑在伪造的合盖状态下。
+    ///     这也是「与用户在终端敲一条等价」唯一的刻意偏差 —— 偏差方向是**更安全**。
     ///
     /// 30 秒上限：命令卡住不能把守护的主循环一起拖住 —— 那个循环还管着电量守卫与熄屏。
     /// 命令以用户权限运行，与用户自己在终端敲一条等价；绝不流经提权助手。
     func runLidCommand(_ cmd: String, phase: String) {
         let c = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !c.isEmpty else { return }
-        var env = ProcessInfo.processInfo.environment
+        var env = stripSimulationEnv(ProcessInfo.processInfo.environment)
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env.removeValue(forKey: "LIDKEEP_QUIET")
         let st = sh("/bin/sh", ["-c", c], timeout: 30, env: env)

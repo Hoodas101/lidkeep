@@ -460,9 +460,21 @@ grep -q 'writePendingBrightness(lidSaved)' Sources/CLI/main.swift \
 
 # 4) 反向：待恢复亮度只能在**确认已开盖**之后消费。
 #    少了这个条件，合盖状态下巡检会把屏幕点亮 —— 正是第 3 条要防的事。
-grep -q 'closed == false' Sources/Shared/SystemState.swift \
-    && ok "待恢复亮度只在确认开盖后消费" \
-    || bad "待恢复亮度缺开盖判断" "consumePendingBrightness 可能不检查盖子状态"
+#    判据写成完整的那一行：它同时锁住「读不到 SMC（nil）时也不消费」这个分支。
+#    只查 `closed == false` 会漏掉「把 nil 当成开盖」的实现 —— 那在台式机/虚拟机上
+#    就是把一块合着的内屏点亮。
+grep -q 'guard let isClosed = closed, isClosed == false else { return false }' Sources/Shared/SystemState.swift \
+    && ok "待恢复亮度只在确认开盖后消费（读不到 SMC 时也不消费）" \
+    || bad "待恢复亮度缺开盖判断" "consumePendingBrightness 可能不检查盖子状态，或把「读不到」当成开盖"
+
+# 4b) 读合盖状态失败要重连一次再读。
+#     本函数几乎总在**系统唤醒之后**被调用，而 SMC 的 IOService 连接恰恰在睡眠 /
+#     唤醒后常常失效 —— 不重连的话，用户开盖那一刻的恢复会落空，要干等下一轮
+#     （App 侧 15 秒；CLI 侧要等用户下次敲命令），表现就是「开盖后屏幕还黑着」。
+#     守护侧的 lidClosedHealing() 早有这套重连，同一个需求不该有两套健壮性。
+grep -q 'for _ in 0..<2 {' Sources/Shared/SystemState.swift \
+    && ok "待恢复亮度的 SMC 读取带一次重连（唤醒后连接失效也能恢复）" \
+    || bad "待恢复亮度缺重连" "唤醒后 SMC 连接失效时，开盖的亮度恢复会被推迟一整轮"
 
 grep -q 'consumePendingBrightness()' Sources/Bar/main.swift \
     && ok "App 巡检会消费待恢复亮度" \
@@ -547,6 +559,132 @@ done
 grep -q 'lidOnCommandField?.currentEditor() == nil' Sources/Bar/main.swift \
     && ok "命令输入框在编辑期间不会被回写覆盖" \
     || bad "命令输入框会被静默覆盖" "syncFromConfig 缺少 currentEditor() 判断，用户输入可能被打断并丢失"
+
+# 12) 测试钩子绝不外泄给**子进程**。App 是非交互的生产入口：用户从终端启动 App 时
+#     若终端里留着调试用的 LK_SIMULATE_LID_CLOSED，守护会**永远认为盖子合着**
+#     （该钩子无条件覆盖真实 SMC，已用探针实测确认），于是熄屏后永不恢复
+#     （开盖看到一块黑屏）、合盖命令只执行 on 不执行 off —— 而日志里看不出任何异常，
+#     因为守护认为自己一切正常。钩子的设计前提是「只在测试脚本里**内联**设置」。
+grep -q 'func stripSimulationEnv' Sources/Shared/SystemState.swift \
+    && ok "测试钩子的剔除逻辑在 Shared（两端共用的唯一实现）" \
+    || bad "stripSimulationEnv 缺失" "派生子进程时无法剔除 LK_SIMULATE_*"
+
+grep -q 'hasPrefix("LK_SIMULATE_")' Sources/Shared/SystemState.swift \
+    && ok "按前缀剔除测试钩子（将来新增钩子不必回来同步这张表）" \
+    || bad "剔除方式改成了枚举三个键" "新增 LK_SIMULATE_* 时会被漏掉，而症状是静默的"
+
+grep -q 'stripSimulationEnv(ProcessInfo.processInfo.environment)' Sources/Bar/main.swift \
+    && ok "App 派生的 CLI / 守护已剔除测试钩子" \
+    || bad "quietEnv 未剔除测试钩子" "从终端启动 App 会让守护认为盖子永远合着"
+
+grep -q 'stripSimulationEnv(ProcessInfo.processInfo.environment)' Sources/CLI/main.swift \
+    && ok "守护派生的用户命令已剔除测试钩子" \
+    || bad "runLidCommand 未剔除测试钩子" "用户的合盖命令会跑在伪造的合盖状态下"
+
+# 13) 「本轮已到点放开」的判据必须收口在**唯一入口** reconcileLidDaemon，
+#     而不是只挡周期巡检。只挡巡检的话，插拔电源（用户没做任何动作）就会把守护
+#     拉回来、时限被无声重置 —— 用户看到的是「设了 30 分钟却一直不睡」，
+#     而日志里只有一次「自动放开」，事后完全看不出是谁撤销的。
+grep -q 'if !force, timeoutFired { return false }' Sources/Bar/main.swift \
+    && ok "超时放开判据收口在唯一入口（自动路径不得重置时限）" \
+    || bad "判据只挡了周期巡检" "插拔电源 / 启动恢复 / 外部改配置会把时限重置"
+
+# 13b) 四条**自动**路径都不得带 force。force 的语义是「用户主动的新意图」
+#      （改方案 / 菜单手动重试），只有那两条重新计时才是合理的。
+#      这条用逐行扫描而不是 grep：要判的是「某一类调用点**没有**某个参数」，
+#      而 grep 只能证明「某处有」。
+n_auto_force=$(py - <<'PYEOF'
+src = open("Sources/Bar/main.swift", encoding="utf-8").read()
+auto = ('"周期巡检"', '"电源来源切换"', '"启动恢复"', '"外部改动配置"')
+bad = 0
+for line in src.splitlines():
+    if "reconcileLidDaemon(" not in line:
+        continue
+    if any(w in line for w in auto) and "force: true" in line:
+        bad += 1
+print(bad)
+PYEOF
+)
+[ "${n_auto_force:-1}" = "0" ] \
+    && ok "四条自动路径都不带 force（用户没动作时不得重新计时）" \
+    || bad "有自动路径带了 force" "${n_auto_force} 处自动路径会重新计时：插一次电源就能重置用户的时限"
+
+# 14) smoke.sh【8】的前提与判据必须一致。那条用例用 LK_SIMULATE_LID_CLOSED=1 让守护
+#     **始终认为盖子合着**，而合盖下 stop() 是**故意不直接恢复**亮度的（恢复等于
+#     点亮一块合着的内屏，正是本机制要防的事），只把目标亮度落盘交接给下一个进程。
+#     旧判据 grep 的是「恢复内屏亮度」—— 只有「退出时已开盖」才会打印，在该用例的
+#     条件下**永远不可达**，于是这条断言只要真跑到就必红。
+#     （本机因 App 常驻而被 skip，所以它从未暴露 —— 这正是「skip 也会掩盖缺陷」。）
+grep -q 'grep -q "待恢复亮度"' dev-tools/smoke.sh \
+    && ok "smoke【8】的判据与「模拟合盖」的前提一致" \
+    || bad "smoke【8】的判据与前提矛盾" "它 grep 的日志在模拟合盖下永远不出现，这条断言必红"
+
+# 15) smoke.sh 里的 nosleep off 必须都带 --no-touch-plan。
+#     `nosleep off` 默认会**归位用户的电源方案**（把当前电源那套的合盖项写成 sleep），
+#     那是给「用户亲手敲 off」准备的语义。测试脚本里它只是**清场**，却会顺手擦掉
+#     用户的方案 —— 而常驻 App 随后按新方案停守护、并把 lidAwake 写成 false，
+#     这一串反应**可能晚于**脚本的 config 还原，于是还原之后配置仍是不一致的。
+#     实测：一次验证跑完，planAC.lid 从 nothing 变成 sleep、lidAwake 从 true 变成
+#     false，用户设的合盖保护就这么没了 —— 而脚本自己的还原动作「看起来成功了」。
+#     这条与源码里那条（本文件稍上的「降级回滚的 nosleep off 带 --no-touch-plan」）
+#     是同一个约束的两处落点：代码里修了，测试脚本漏了。
+n_pollute=$(py - <<'PYEOF'
+src = open("dev-tools/smoke.sh", encoding="utf-8").read()
+bad = 0
+for line in src.splitlines():
+    s = line.strip()
+    # 只认真正的**调用**（`"$B" nosleep off`）。判据若放宽成「行里含 nosleep off」，
+    # 断言描述文本（如 ok "nosleep off 把 pid 文件之外的守护也收干净"）也会被算进来，
+    # 于是这条守卫会一直报红 —— 一个分不清「调用」与「提到」的检查，本身就是缺陷。
+    if s.startswith("#") or '"$B" nosleep off' not in s:
+        continue
+    if "--no-touch-plan" not in s:
+        bad += 1
+print(bad)
+PYEOF
+)
+[ "${n_pollute:-1}" = "0" ] \
+    && ok "smoke.sh 的 nosleep off 都带 --no-touch-plan（不会擦掉用户方案）" \
+    || bad "smoke.sh 的 nosleep off 会污染用户方案" "${n_pollute} 处未带 --no-touch-plan：跑一次测试就会把用户的合盖设置改掉"
+
+# 16) smoke【8b】必须等守护真的退出之后才读标记文件。
+#     `nosleep on` 的语义是「spawn 守护 → 确认它活着 → 立即返回」，它**不等**守护跑完
+#     （--timeout 是守护自己的寿命）。少了这个等待，读到的只是「on 已执行、off 还没到」
+#     的半截标记，断言会把 off 误判成「没执行」—— 本轮实测踩到，而真因只是读早了。
+#     判据是「有一个等 nosleep.pid 消失的循环」：stop() 在**执行完 off 命令之后**才删它。
+#     注意不能只 grep 这个路径 —— 它在脚本里还有别的用处（daemon_alive、两处 rm -f），
+#     只 grep 它的话，把等待循环整个删掉也不会报（变异反证时暴露过这一点）。
+n_wait=$(py - <<'PYEOF'
+src = open("dev-tools/smoke.sh", encoding="utf-8").read()
+lines = src.splitlines()
+found = 0
+for i, l in enumerate(lines):
+    if "$SUP_DIR/nosleep.pid" in l and "|| break" in l:
+        if any("for " in lines[j] for j in range(max(0, i - 3), i)):
+            found += 1
+print(found)
+PYEOF
+)
+[ "${n_wait:-0}" -ge 1 ] \
+    && ok "smoke【8b】等守护退出后才读标记（不会把 off 误判成没执行）" \
+    || bad "smoke【8b】读标记太早" "找不到「等 nosleep.pid 消失」的循环：nosleep on 立即返回，off 还没跑就读了"
+
+# 17) smoke【6】的断言归属判据必须是**差分**，且基线必须在拨开关**之前**取。
+#     原写法是「关掉 keep-awake 之后一条自有断言都不剩」，它在真实用户的机器上必然报红：
+#     合盖守护自己会拉一个 caffeinate（doctor 按亲缘关系判定，同样算作「本程序持有」），
+#     而装了 LidKeep 的人几乎总让守护常驻 —— 那正是它的用途。反过来，这条判据对
+#     「开关空转」又永远判绿（守护那条自始至终都在），于是两条断言一假一空转。
+#     现在只比较「拨开关前后持有者 pid 的差集」：守护那条落不进差集，天然被排除。
+#     顺序也要一起锁住 —— 基线若在拨开关之后才取，差集恒为空，又变成一条假红。
+ln_base=$(grep -n 'bs_assert_base.txt' dev-tools/smoke.sh | head -1 | cut -d: -f1)
+ln_on=$(grep -n 'plan --ac --keep-awake on' dev-tools/smoke.sh | head -1 | cut -d: -f1)
+n_diff=$(grep -c 'grep -vxF -f /tmp/bs_assert_base.txt' dev-tools/smoke.sh)
+if [ "${n_diff:-0}" -ge 1 ] && [ -n "$ln_base" ] && [ -n "$ln_on" ] && [ "$ln_base" -lt "$ln_on" ]; then
+    ok "smoke【6】用差集判据，且基线在拨开关之前取（第 ${ln_base} 行 早于 第 ${ln_on} 行）"
+else
+    bad "smoke【6】的断言归属判据不可靠" \
+        "差集=${n_diff} 基线行=${ln_base} 开启行=${ln_on}：存在性判据在守护常驻时必然报红、且对空转判绿"
+fi
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

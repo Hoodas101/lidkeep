@@ -77,9 +77,46 @@ changed).
   the deadline and the commands — went dead along with it, with no indication
   anywhere that they had. Lid detection is now independent of the blanking
   switch.
+- **The deadline could be undone by things the user never did.** The "already
+  released this cycle" marker was only consulted by the 15-second patrol, but
+  five other paths start the daemon — switching plans, plugging or unplugging
+  power, launch recovery, an external config edit, and the menu retry. All but
+  the last are automatic, so plugging in a charger silently restarted the clock
+  and "keep awake for 30 minutes" became "keep awake indefinitely", with a single
+  "released" line in the log to show for it. The check now lives at the one
+  place that starts the daemon, and only user-initiated actions (changing the
+  plan, retrying from the menu) bypass it.
+- **Test-hook environment variables leaked into the daemon.** `LK_SIMULATE_*`
+  exists so the smoke tests can fabricate a closed lid, a low battery or a hot
+  machine. The app passed its own environment straight through when spawning the
+  CLI and the daemon, so starting the app from a terminal that still had
+  `LK_SIMULATE_LID_CLOSED=1` exported made the daemon believe the lid was shut
+  **forever**: the display stayed dark after opening, and the close/open commands
+  ran only one half of the pair — with nothing unusual in the log, because the
+  daemon thought everything was fine. Both spawn points now strip every
+  `LK_SIMULATE_*` variable by prefix, and the rule lives in one shared function.
+- **A display handed off on exit might not come back on the first try.** The
+  pending-brightness consumer reads the lid state once, but it is almost always
+  called right after a wake — exactly when the SMC connection is prone to having
+  gone stale. A failed read now reconnects and retries once, matching what the
+  daemon's own `lidClosedHealing()` has always done.
 
 ### Changed
 
+- **`regress.sh` gained 11 more assertions (82 → 93), three of which close holes
+  in the smoke tests themselves.** The closed-lid blanking case grepped for a log
+  line that only "exits with the lid already open" can print, while the case
+  simulates a lid that is always shut — that assertion could never pass; it just
+  never ran, because the case is skipped whenever the app is running. The
+  script's own `nosleep off` calls also went without `--no-touch-plan`, which
+  makes `nosleep off` put the current power plan's lid setting back to sleep: the
+  app then sees an external config change, stops the daemon and writes
+  `lidAwake = false`, and that sequence can land *after* the script restores the
+  config — so a test run could quietly erase the user's closed-lid setting. And
+  the new command case now waits for the daemon to exit before reading its
+  marker: `nosleep on` returns as soon as the daemon is confirmed alive, so
+  reading immediately only ever saw the close half of the pair. The eleventh
+  assertion pins the shape of the assertion-ownership case (see below).
 - **`SMCLid` moved to `Sources/Shared/SMC.swift`.** Both ends need the lid state
   now — the CLI to detect the close, the app to decide whether a handed-off
   brightness may be restored — and this project has been bitten repeatedly by
@@ -110,6 +147,26 @@ changed).
   refused to start, and the failures read like a code regression. The suite now
   forces `LK_SIMULATE_BATTERY`, so its result depends on the code rather than on
   the machine it happens to run on.
+- **The assertion-ownership smoke case was at once always-red and unfailable.**
+  It required that, after turning "keep awake with the display off" back off,
+  `doctor` list no self-held assertions at all. But the closed-lid daemon spawns
+  its own `caffeinate`, and `doctor` attributes an assertion by parentage —
+  correctly — so on any machine that actually uses the tool (lid plan "keep
+  awake", daemon resident) that assertion is red every single time. The check was
+  therefore unreachable, and its mirror image passed for the wrong reason: it
+  only asked whether *any* self-held assertion existed, and the daemon's was
+  always there, so a genuinely dead switch would still have reported green. Both
+  now compare *sets* of holder PIDs against a baseline taken before the switch is
+  flipped, so the daemon's assertion — present throughout — falls out of the
+  difference. The case no longer has to guess which PID belongs to whom, and it
+  no longer rests on a precondition that does not hold on a real user's machine.
+  The `DisplaySleep` check is likewise scoped to the newly appeared assertions
+  only. Verified by mutation: writing the set difference as an intersection, and
+  turning the switch into a no-op, each turn one of the two assertions red.
+  `regress.sh` now also pins the shape of that case — the difference operation
+  must be there, and the baseline must be captured *before* the switch is
+  flipped, since a baseline taken afterwards makes the difference permanently
+  empty and the assertion permanently red.
 
 ## [2.2.6] - 2026-10-08
 

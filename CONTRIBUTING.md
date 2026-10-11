@@ -51,7 +51,7 @@ external packages.
 
 ```bash
 make test    # 1. check-l10n.py  — key coverage across all six tables (blocking)
-             # 2. regress.sh     — 82 source-level assertions on the fixes above
+             # 2. regress.sh     — 93 source-level assertions on the fixes above
              # 3. smoke.sh       — end-to-end, real blackout / anti-sleep paths
 ```
 
