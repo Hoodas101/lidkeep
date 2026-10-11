@@ -572,6 +572,7 @@ let L10nES: [String: String] = [
     "lid: 守护退出时仍处合盖，内屏保持熄灭（待恢复亮度 ": "lid: el demonio sale con la tapa aún cerrada — la pantalla interna permanece apagada (brillo ",
     " 已留给 App 在开盖后恢复）": " queda para que la app lo restaure al abrir la tapa)",
     "lid: 已恢复上次合盖退出时保留的内屏亮度": "lid: se restauró el brillo de la pantalla interna guardado en la última salida con la tapa cerrada",
+    "lid: 开始执行退出命令（最长 30 秒；若本行之后没有完成行，说明进程被强制结束了）": "lid: iniciando el comando de salida (máx. 30 s; si no sigue una línea de finalización, el proceso fue terminado)",
     "nosleep-daemon: --lid-timeout 取值非法: ": "nosleep-daemon: valor de --lid-timeout no válido: ",
     "错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ": "Error: --lid-timeout necesita un número de segundos entre 0 y 31536000 (0 = sin límite), recibido: ",
     "  合盖超时: ": "  Tiempo límite de tapa: ",

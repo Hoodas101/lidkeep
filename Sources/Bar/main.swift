@@ -2070,8 +2070,13 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         hkRecorder?.isEnabled = cfg.hotkeyEnabled
         timeoutPop?.selectItem(at: timeoutChoices.firstIndex { $0.1 == cfg.timeout }
                               ?? timeoutChoices.firstIndex { $0.1 == 43200 }!)
-        lidOnCommandField?.stringValue = cfg.lidOnCommand
-        lidOffCommandField?.stringValue = cfg.lidOffCommand
+        // 正在编辑的输入框不回写：syncFromConfig 会在 commit() 之后、以及外部改了
+        // config.json 时被调用，而此时光标可能还在框里。直接赋 stringValue 会把用户
+        // 打了一半的命令换成盘上的旧值，且**毫无提示** —— 与 slider 拖动期间不回写
+        // 是同一个道理（见 isDraggingSlider）。落盘时机本就是回车 / 失焦，所以跳过
+        // 这一格不会漏掉任何改动：失焦那次 action 会把它写进去，然后才走到这里。
+        if lidOnCommandField?.currentEditor() == nil { lidOnCommandField?.stringValue = cfg.lidOnCommand }
+        if lidOffCommandField?.currentEditor() == nil { lidOffCommandField?.stringValue = cfg.lidOffCommand }
         lidTimeoutPop?.selectItem(at: lidTimeoutChoices.firstIndex { $0.1 == cfg.lidTimeout }
                                   ?? lidTimeoutChoices.firstIndex { $0.1 == 0 }!)
 

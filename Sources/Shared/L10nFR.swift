@@ -572,6 +572,7 @@ let L10nFR: [String: String] = [
     "lid: 守护退出时仍处合盖，内屏保持熄灭（待恢复亮度 ": "lid: arrêt du démon alors que le capot est encore fermé — l'écran interne reste éteint (luminosité ",
     " 已留给 App 在开盖后恢复）": " confiée à l'app, restaurée à l'ouverture)",
     "lid: 已恢复上次合盖退出时保留的内屏亮度": "lid: luminosité de l'écran interne conservée lors du dernier arrêt capot fermé, restaurée",
+    "lid: 开始执行退出命令（最长 30 秒；若本行之后没有完成行，说明进程被强制结束了）": "lid: exécution de la commande de sortie (30 s max ; si aucune ligne d'achèvement ne suit, le processus a été tué)",
     "nosleep-daemon: --lid-timeout 取值非法: ": "nosleep-daemon : valeur --lid-timeout invalide : ",
     "错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ": "Erreur : --lid-timeout attend un nombre de secondes entre 0 et 31536000 (0 = sans limite), reçu : ",
     "  合盖超时: ": "  Délai capot : ",

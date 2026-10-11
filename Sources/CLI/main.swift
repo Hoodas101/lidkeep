@@ -770,9 +770,18 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
         }
         // 成对收尾：本次合盖周期若执行过 lidOnCommand，退出时必须把 off 那条跑掉，
         // 否则用户用来「合盖暂停、开盖恢复」的成对命令会缺一半（实测就是机器一直不睡）。
+        //
+        // 先记一行「开始执行」。这条路径最长可占 30 秒，而本进程被别人 SIGTERM 掉时，
+        // 对方通常只等几秒就升级成 SIGKILL（takeOverStaleDaemons 的宽限期只有 3-5 秒），
+        // 命令会被拦腰截断。此时若日志里只有「已执行」没有「开始执行」，事后分不清
+        // 「根本没跑」和「跑一半被打断」—— 少了这一行，截断就是静默失败。
         if lidOnCommandFired {
             lidOnCommandFired = false
-            runLidCommand(loadConfig().lidOffCommand, phase: L("停止"))
+            let offCmd = loadConfig().lidOffCommand
+            if !offCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                log(L("lid: 开始执行退出命令（最长 30 秒；若本行之后没有完成行，说明进程被强制结束了）"))
+            }
+            runLidCommand(offCmd, phase: L("停止"))
         }
         if let ob = lidWakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(ob)
@@ -2328,8 +2337,11 @@ case "config":
             i += 2
         }
         else if args[i] == "--lid-timeout", i + 1 < args.count {
-            // 与 --timeout 同一个夹紧函数：0 表示不限，非法值一律报错而不是当成不限。
-            guard let t = parseTimeoutArg(args[i + 1]) else {
+            // 与上面的 --timeout 用**同一种**判据：显式区间，负数一律报错。
+            // 早先这里走 parseTimeoutArg，而那个函数会夹紧（-1 → 0），于是
+            // `--lid-timeout -1` 被静默变成「不限」—— 用户以为设了时限，实际什么都没设。
+            // 更糟的是同一个命令里 `--timeout -1` 是报错的，两个同类选项行为相反。
+            guard let t = Double(args[i + 1]), t.isFinite, t >= 0, t <= timeoutUpperBound else {
                 print((L("错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ") + "\(args[i + 1])")); exit(1)
             }
             c.lidTimeout = t; i += 2

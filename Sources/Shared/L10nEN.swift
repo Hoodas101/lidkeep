@@ -578,6 +578,7 @@ let L10nEN: [String: String] = [
     "lid: 守护退出时仍处合盖，内屏保持熄灭（待恢复亮度 ": "lid: exiting while the lid is still closed — keeping the internal display off (brightness ",
     " 已留给 App 在开盖后恢复）": " handed to the app to restore once the lid opens)",
     "lid: 已恢复上次合盖退出时保留的内屏亮度": "lid: restored the internal display brightness kept from the last lid-closed exit",
+    "lid: 开始执行退出命令（最长 30 秒；若本行之后没有完成行，说明进程被强制结束了）": "lid: starting the exit command (up to 30 s; if no completion line follows, the process was killed)",
     "nosleep-daemon: --lid-timeout 取值非法: ": "nosleep-daemon: invalid --lid-timeout value: ",
     "错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ": "Error: --lid-timeout needs a number of seconds between 0 and 31536000 (0 = no limit), got: ",
     "  合盖超时: ": "  Lid timeout: ",

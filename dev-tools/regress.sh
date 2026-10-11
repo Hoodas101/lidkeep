@@ -528,12 +528,25 @@ lt0=$(py -c "import json,sys;print(int(float(json.load(open(sys.argv[1]))['lidTi
     || bad "--lid-timeout 0 语义错误" "落盘值为 ${lt0}，应为 0"
 
 # 10) 非法值必须报错而不是被静默当成「不限」。
-out=$("$B" config --lid-timeout abc 2>&1); rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -q "31536000"; then
-    ok "--lid-timeout 非法值被拒绝"
-else
-    bad "--lid-timeout 非法值未被拒绝" "rc=$rc out=$out"
-fi
+#     负数这一条是实测抓到的：早先这里走 parseTimeoutArg（那个函数会**夹紧**），
+#     `--lid-timeout -1` 于是被静默变成 0 = 「不限」—— 用户以为设了时限，实际什么都没设。
+#     而同一个命令里 `--timeout -1` 是报错退出的，两个同类选项行为相反。
+for bad_lt in abc -1 -0.5 nan inf 1e400 31536001; do
+    out=$("$B" config --lid-timeout "$bad_lt" 2>&1); rc=$?
+    if [ "$rc" -ne 0 ] && echo "$out" | grep -q "31536000"; then
+        ok "--lid-timeout 拒绝非法值 ${bad_lt}"
+    else
+        bad "--lid-timeout 未拒绝 ${bad_lt}" "rc=$rc out=$out"
+    fi
+done
+
+# 11) 正在编辑的输入框不得被 syncFromConfig 覆盖。
+#     它既在 commit() 之后跑，也在外部改了 config.json 时跑，而此刻光标可能还在框里。
+#     直接赋 stringValue 会把用户打了一半的命令换成盘上的旧值，且毫无提示 ——
+#     与 slider 拖动期间不回写是同一个道理。漏了这条，用户输入会静默丢失。
+grep -q 'lidOnCommandField?.currentEditor() == nil' Sources/Bar/main.swift \
+    && ok "命令输入框在编辑期间不会被回写覆盖" \
+    || bad "命令输入框会被静默覆盖" "syncFromConfig 缺少 currentEditor() 判断，用户输入可能被打断并丢失"
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

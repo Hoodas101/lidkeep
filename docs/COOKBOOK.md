@@ -152,6 +152,9 @@ lidkeep config --lid-off "open -a Ollama"                          # 开盖 / �
 - 环境里的 `PATH` 已补 `/usr/local/bin` 与 `/opt/homebrew/bin`——从访达启动的 App 继承到的
   `PATH` 几乎为空，不补的话 `pkill`、`node`、`ffmpeg` 这类命令会找不到。
 - 命令在**内屏熄灭之后**才执行，所以不会和熄屏逻辑打架。
+- 收尾那条（`--lid-off`）请写得**短小、可重复执行**：它跑在守护的退出路径上，
+  而接管方只等 3–5 秒就会强制结束守护，慢命令可能被截断。日志里先有
+  「开始执行退出命令」、其后没有完成行，就说明被截断了。
 
 > 想查「到底是谁顶着不让睡」：`pmset -g assertions`。除了你自己的服务，
 > 第三方远程控制软件（ToDesk、向日葵、UURemote 等）也会持有断言，`lidkeep doctor`

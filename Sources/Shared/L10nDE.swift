@@ -572,6 +572,7 @@ let L10nDE: [String: String] = [
     "lid: 守护退出时仍处合盖，内屏保持熄灭（待恢复亮度 ": "lid: Daemon beendet sich bei noch geschlossenem Deckel — internes Display bleibt aus (Helligkeit ",
     " 已留给 App 在开盖后恢复）": " wird von der App nach dem Öffnen wiederhergestellt)",
     "lid: 已恢复上次合盖退出时保留的内屏亮度": "lid: Helligkeit des internen Displays aus dem letzten Deckel-Ende wiederhergestellt",
+    "lid: 开始执行退出命令（最长 30 秒；若本行之后没有完成行，说明进程被强制结束了）": "lid: Exit-Befehl wird gestartet (max. 30 s; folgt danach keine Abschlusszeile, wurde der Prozess beendet)",
     "nosleep-daemon: --lid-timeout 取值非法: ": "nosleep-daemon: ungültiger Wert für --lid-timeout: ",
     "错误：--lid-timeout 需要 0 到 31536000 之间的秒数（0 = 不限），收到: ": "Fehler: --lid-timeout erwartet Sekunden zwischen 0 und 31536000 (0 = kein Limit), erhalten: ",
     "  合盖超时: ": "  Deckel-Timeout: ",

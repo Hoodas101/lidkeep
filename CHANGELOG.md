@@ -43,6 +43,22 @@ changed).
 
 ### Fixed
 
+- **`--lid-timeout` silently turned a negative value into "no limit."**
+  `config --lid-timeout -1` was accepted and stored as `0`, which means unlimited —
+  so a mistyped negative produced the exact opposite of what was asked for, with
+  no message at all. Its sibling in the same command, `config --timeout`, rejects
+  negatives outright, so one typo behaved two different ways two flags apart. The
+  comment above the code already claimed "illegal values are always an error,
+  never treated as unlimited"; the code did the opposite. `--lid-timeout` now
+  uses the same explicit range check as `--timeout`.
+- **A command field was overwritten while it was being typed in.** The settings
+  panel syncs from disk both after every commit and whenever `config.json`
+  changes underneath it. Assigning `stringValue` to a field that still held the
+  keyboard focus replaced whatever had been typed with the stored value — and
+  silently, because the field's own action (which fires on blur) had not run yet.
+  Both command fields are now skipped while they hold an editor, the same way the
+  brightness slider is skipped mid-drag. Nothing is lost by skipping: the blur
+  that ends editing commits first.
 - **Stopping the daemon while the lid was still closed lit the built-in panel.**
   The stop path restored the saved brightness unconditionally, so the ordinary
   sequence — lid closed, then the power source switches to battery, then the
@@ -68,18 +84,27 @@ changed).
   now — the CLI to detect the close, the app to decide whether a handed-off
   brightness may be restored — and this project has been bitten repeatedly by
   two copies of one implementation drifting apart.
-- **`regress.sh` gained 17 assertions (58 → 75) and a guard against a `bash` 3.2
+- **`regress.sh` gained 24 assertions (58 → 82) and a guard against a `bash` 3.2
   trap.** `/bin/sh` on macOS is bash 3.2, which swallows multibyte characters
   into the variable name: `$VAR）` parses as a variable called `VAR）`. Under
   `set -u` that is a hard error; without it the variable silently expands to
   nothing and the assertion can never fail — a check that cannot fail is worse
   than no check, because it reports green. The new guard scans the script for a
   `$VAR` immediately followed by a non-ASCII byte and runs *first*, since a
-  script that aborts partway never reaches a guard placed further down. One of
-  the new assertions checks source order rather than presence — that the
-  closed-lid command sits after the brightness call inside `checkLid` — and was
-  verified against both a reordered and a deleted mutation, so it fails closed
-  instead of quietly passing.
+  script that aborts partway never reaches a guard placed further down. Two of
+  the new assertions were verified by mutation rather than by passing: the
+  ordering check was run against a reordered and a deleted copy, and the
+  `--lid-timeout` range check was run against the pre-fix implementation, which
+  it correctly rejected.
+- **The exit command now logs a start line.** The daemon's shutdown runs the
+  paired `lidOffCommand`, which may take up to 30 seconds, while every process
+  that waits for the daemon to stop escalates to `SIGKILL` after 3–5 seconds
+  (`takeOverStaleDaemons`). When that happens the command is cut off, and
+  without a start line the log shows neither a completion nor an explanation —
+  "never ran" and "ran halfway and was killed" look identical. The daemon now
+  logs that it is starting the command, so an interruption is visible instead of
+  silent. A cleanup command should therefore be assumed interruptible: keep it
+  short, or make it safe to run again.
 - **`smoke.sh` pins the simulated battery.** Three cases failed on a host with
   `batteryFloor` set to 80 and a real charge of 75%: the battery guard correctly
   refused to start, and the failures read like a code regression. The suite now
