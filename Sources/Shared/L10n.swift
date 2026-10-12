@@ -82,8 +82,12 @@ enum L10n {
 
     /// 读 config.json 的 lang 字段（不依赖 Config 结构，避免初始化循环）。
     /// 返回 nil = auto 或取值不认识 → 交给系统语言。
+    ///
+    /// 路径复用 `configFile` 而不是自己拼一遍：它是「配置在哪」的唯一定义，也承担着
+    /// `LIDKEEP_DATA_DIR` 的隔离。这里若另拼一份，测试就会「界面语言读用户那份、
+    /// 其余配置读临时那份」，同一次运行里两份配置打架 —— 比不隔离更难查。
     private static func configuredLang() -> String? {
-        let p = NSHomeDirectory() + "/Library/Application Support/LidKeep/config.json"
+        let p = configFile
         guard let d = FileManager.default.contents(atPath: p),
               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               let s = o["lang"] as? String else { return nil }

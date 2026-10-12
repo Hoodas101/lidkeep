@@ -885,21 +885,21 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
     RunLoop.main.add(poll, forMode: .common)
 
     // 电量守卫：合盖 + 电池 + 不睡眠是最容易耗尽电量的组合，机器在包里发热直到没电。
-    // 所以电量下限对防睡眠同样强制生效（与关屏共用同一阈值）。
+    // App 不在跑时（单独 `nosleep on --system`）这条心跳是唯一的保护，所以它必须留着。
+    //
+    // 但**放不放手的决定权在 `batteryAction`**，判据见 `batteryReleasesAntiSleep`：
+    // 原先这条心跳完全不看它、一律停，与 App 侧的守卫（`scheduleBatteryGuard` 的 switch）
+    // 对同一个设置给出相反行为 —— `notifyOnly` 下 App 拉起守护、守护 30 秒后自己停掉、
+    // App 再拉起，形成 30 秒周期的抖动并刷日志；`restoreOnly` 下用户选了「防睡眠继续」，
+    // 守护却在 30 秒内把它停掉。
     //
     // `touchPlan: false`：电量与过热一样是**瞬时**状态，插上电源就恢复，所以只停守护、
-    // 绝不改用户的方案 —— 这与菜单栏 App 的过热保护走 `off --no-persist` 是同一条道理
-    // （见下面 `off` 分支的注释），两个兄弟守卫必须一致。照常清方案的话，用户一次电量
-    // 掉到下限就永久丢掉「合盖不睡」，恰好是这个守卫承诺绝不会发生的事。
-    //
-    // 不动方案也**不会**被巡检当场撤销：`batteryBlocksStart()` 用的是同一组判据
-    // （电池 + 放电 + 低于下限），电量恢复前 App 根本起不来守护，所以这里不需要靠
-    // 「归位方案」来阻止重拉 —— 而 `nosleep off` 与 `--timeout` 两条路径必须清方案，
-    // 正因为它们没有这层前置判据。
+    // 绝不改用户的方案（理由与完整清单见 `clearLidAwake` 的注释）。
     if cfg.batteryFloor > 0 {
         let g = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
             let b = batteryStatus()
             guard b.onBattery, b.discharging, b.percent <= cfg.batteryFloor else { return }
+            guard batteryReleasesAntiSleep(cfg) else { return }
             let m = (L("电量 ") + "\(b.percent)" + L("% 已达下限 ") + "\(cfg.batteryFloor)" + L("%，自动停止防睡眠"))
             log(m); clearLidAwake(touchPlan: false); stop(m, notifyUser: true); exit(0)
         }
@@ -909,25 +909,38 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
     if let t = timeout, t > 0 {
         Timer.scheduledTimer(withTimeInterval: t, repeats: false) { _ in
             log((L("nosleep: 超时 ") + "\(Int(t))" + "s"))
-            clearLidAwake()
+            // `touchPlan: false`：`--timeout` 约束的是**本次守护的寿命**，不是用户的方案。
+            // 归位方案的话，跑一次 `nosleep on --timeout 2` 就把「合盖不睡」永久改成 sleep ——
+            // 实测踩过：诊断冒烟测试时把用户的 planAC.lid 从 nothing 改成 sleep，
+            // 且 App 会在 15 秒内重载并吸收，11 小时后一次写盘把它固化。
+            // 时限结束后按方案该不该继续，由方案说话；要限住合盖时长请用 `lidTimeout`。
+            clearLidAwake(touchPlan: false)
             stop((L("已到设定时长 ") + "\(Int(t))" + L(" 秒")), notifyUser: true); exit(0)
         }
     }
     runAppLoop()
 }
 
-/// 合盖模式的持久标志。凡防睡眠自动结束（电量 / 超时 / 手动 off）都必须清除，
-/// 否则菜单栏 App 会在下次启动时把它当作仍然想要的模式重新拉起。
-/// 关闭防睡眠时必须**同时**把「当前电源来源那套方案」的合盖项归位。
+/// 合盖模式的持久标志。凡防睡眠结束都必须清除，否则菜单栏 App 会在下次启动时
+/// 把它当作仍然想要的模式重新拉起。
 ///
+/// **归位方案（`touchPlan: true`）只给一条路径用：用户显式敲的 `nosleep off`。**
 /// 只清 lidAwake 是不够的：方案里还写着 lid=nothing，菜单栏 App 一重投影
 /// 就把标志改回 true，并把守护重新拉起来——用户刚敲的 `nosleep off` 被静默撤销，
 /// 而当 App 没在跑时又确实关掉了，于是「同一命令，结果取决于 App 是否常驻」。
 ///
-/// `touchPlan = false` 供菜单栏 App 的「按方案收尾」路径使用：那条路径里方案
-/// 本来就写着 sleep，App 只是在停掉一个还没被停掉的守护。让它连带改方案，
-/// 等于 App 越过用户把设置面板里的选择擦了 —— 且不留任何日志。
-/// 实测症状：把 planAC.lid 写回 nothing，20 秒内被无声改回 sleep。
+/// 反过来，**所有自动结束的路径都不得归位方案**，它们一律传 `touchPlan: false`：
+/// 电量触底、`--timeout` 到点、App 的按方案收尾、过热保护。理由是同一个 ——
+/// 这些都是瞬时状态或超时，会自行过去，而归位方案是把用户的**持久设置**永久改掉。
+/// 实测踩过两次：一次是电量守卫（掉一次到下限就丢掉「合盖不睡」），一次是 `--timeout`
+/// （跑一次冒烟测试就把 planAC.lid 从 nothing 改成 sleep）。App 的按方案收尾路径更直白：
+/// 那条路径里方案本来就写着 sleep，让它连带改方案等于 App 越过用户把设置面板里的选择
+/// 擦了 —— 且不留任何日志。
+///
+/// 那么「停了会不会被巡检当场撤销」？各自动路径靠自己的前置判据兜住，不需要归位方案：
+/// 电量守卫靠 `batteryBlocksStart`（同一组判据），合盖时限靠 `lidTimeoutFired` 标记，
+/// `--timeout` 则本来就只约束**本次守护的寿命** —— 它结束后按方案该不该继续，由方案说话
+/// （要限住合盖时长请用 `lidTimeout`）。
 func clearLidAwake(touchPlan: Bool = true) {
     var c = loadConfig()
     var dirty = false

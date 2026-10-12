@@ -66,6 +66,8 @@ cleanup() {
         for p in $DECOY_PIDS; do kill "$p" 2>/dev/null; done
     fi
     rm -f "$(dirname "$CFG")/_sim-battery" "$(dirname "$CFG")/_sim-thermal"
+    # 隔离目录兜底：若【3】中途 abort，切回真实目录那段没跑到，这里把它收走。
+    rm -rf "${LIDKEEP_DATA_DIR:-}"
     if [ -f /tmp/bs_cfg_user_backup.json ]; then
         cp /tmp/bs_cfg_user_backup.json "$CFG" 2>/dev/null
     fi
@@ -154,6 +156,19 @@ accept "nosleep status"             "$B" nosleep status
 # ---------- 3. 配置往返 ----------
 echo
 echo "【3】配置读写往返"
+# 本段整段搬进隔离目录。它只验证 CLI 自己的配置读写与自愈，与 App 无关，但原来
+# 无条件改用户那份 config.json（batteryFloor / batteryAction / planAC / planBattery…），
+# 再在末尾写回去 —— 这套「改了再还原」在常驻 App 面前是失效的：App 每 15 秒把外部
+# 改动吸收进内存，末尾的还原只改得动文件、改不动 App 的内存，App 下一次写盘就把中间态
+# 固化。实测后果：用户的合盖命令（一条 301 字符的 launchctl 循环）被同类用例擦成
+# `echo on`，且下一次跑脚本备份到的已是脏值 —— 污染跨次累积，用户毫无察觉。
+# 搬进隔离目录后，用户那份从头到尾只被读了一次（下面 cp 那一下）。
+_REAL_SUP_DIR="$SUP_DIR"
+export LIDKEEP_DATA_DIR="$(mktemp -d)"
+[ -n "$LIDKEEP_DATA_DIR" ] || { echo "无法创建临时目录，拒绝在用户配置上跑测试" >&2; exit 1; }
+cp "$CFG" "$LIDKEEP_DATA_DIR/config.json" 2>/dev/null || true
+CFG="$LIDKEEP_DATA_DIR/config.json"
+SUP_DIR="$LIDKEEP_DATA_DIR"
 $B config >/dev/null 2>&1
 # 压缩掉空白再取字段：App 保存的是 pretty-printed JSON（"batteryFloor" : 20），
 # CLI 保存的是紧凑格式，两种都要能解析
@@ -245,9 +260,14 @@ fi
 $B config --battery "$orig" >/dev/null 2>&1
 $B plan --ac --lid "$ac_lid" --keep-awake "$ac_ka" >/dev/null 2>&1
 $B plan --battery --lid "$bat_lid" --keep-awake "$bat_ka" >/dev/null 2>&1
-# 写完要盯 4 秒再判：常驻 App 的「读-改-写」窗口约 1 秒（中途要 spawn 守护进程），
-# 若它拿旧快照整份回写，刚写进去的方案会在 1 秒后被翻回去——只查一次的断言会漏掉它
-# （实测就是这样漏掉过一次，用户看到的是「改完自己变回去」）。
+# 写完要盯 4 秒再判：写盘与「读回」之间隔着一个读-改-写窗口（App 那条路中途还要
+# spawn 守护进程），只查一次的断言会漏掉「一秒后才被翻回去」的情况 —— 实测就这样
+# 漏掉过一次，用户看到的是「改完自己变回去」。
+#
+# 注意本段已在隔离目录里跑，所以这里盯的是「CLI 自己不会把刚写的方案翻回去」。
+# 「App 会不会拿旧快照整份回写、把外部改动盖掉」由 regress.sh 的源码级断言覆盖
+# （它要求 reloadConfigIfChanged 必须检出 lidTimeout 变化并重启守护）——
+# 两边各管一层，不要因为这里看不见 App 就把那条源码断言删掉。
 stuck=1
 for _ in 1 2 3 4 5 6 7 8; do
     sleep 0.5
@@ -257,6 +277,13 @@ for _ in 1 2 3 4 5 6 7 8; do
 done
 [ "$stuck" = "1" ] && ok "电源方案已复原且 4 秒内未被回写覆盖（AC=${ac_lid} / 电池=${bat_lid}）" \
                    || bad "电源方案被回写覆盖（AC=$(lid_of planAC) 电池=$(lid_of planBattery)，期望 AC=${ac_lid} 电池=${bat_lid}）"
+
+# 本段到此结束：清掉隔离目录并把路径切回真实目录 —— 后面的用例要读真实的
+# _sim-* 钩子与日志，其中【13】【14】【16】还要观察常驻 App 的反应。
+rm -rf "$LIDKEEP_DATA_DIR"
+unset LIDKEEP_DATA_DIR
+CFG="$_REAL_SUP_DIR/config.json"
+SUP_DIR="$_REAL_SUP_DIR"
 
 # ---------- 4. 电量保护 ----------
 echo

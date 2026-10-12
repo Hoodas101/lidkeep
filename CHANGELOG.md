@@ -40,6 +40,14 @@ changed).
   have `LIDKEEP_QUIET` stripped, so a command you asked for is still allowed to
   notify you. This is the hook for "shut the local model server down when the
   lid shuts" — the case that motivated the feature.
+- **`LIDKEEP_DATA_DIR` redirects where the configuration lives.** Set it and both
+  the app and the CLI read and write `config.json`, the log and the state files
+  under that path instead of `~/Library/Application Support/LidKeep`. It exists so
+  the development scripts can exercise configuration round-trips — and the
+  invalid-value rejections — without touching the configuration a user is actually
+  running on. Unset *or empty* means the standard location, exactly as before; the
+  empty case is checked explicitly because an empty prefix would otherwise resolve
+  to `/config.json`.
 
 ### Fixed
 
@@ -123,8 +131,61 @@ changed).
   recovers — which is exactly why `nosleep off` and `--timeout` *do* need to
   reset the plan, and this path does not. The thermal guard already had this
   right (`off --no-persist`); the two sibling guards disagreed.
+- **`batteryAction` was honoured by one guard and ignored by the other.** Three
+  values decide what happens at the threshold, and two of them say explicitly
+  *not* to let go: `restoreOnly` is "restore the screen, keep blocking sleep",
+  `notifyOnly` is "notify only, do not intervene". The daemon's own battery heartbeat never looked at the value and
+  released anyway, while the app's start gate exempted only `notifyOnly` — so one
+  setting produced opposite behaviour on the two sides. With `notifyOnly` the app
+  raised the daemon, the daemon stopped itself 30 seconds later, the app raised it
+  again: a 30-second flap, two log lines per cycle. With `restoreOnly` it was
+  blunter — the user had chosen "keep blocking sleep" and the daemon stopped it
+  within 30 seconds. Both sides now consult one predicate,
+  `batteryReleasesAntiSleep`, and only `restoreAndRelease` lets go. That predicate
+  also replaces the start gate's old `notifyOnly`-only exemption, which had made
+  `restoreOnly` history-dependent: a daemon already running kept going, but one
+  that had stopped could not come back.
+- **`--timeout` rewrote the user's power plan when it expired.** `nosleep on
+  --timeout N` is a request to stay awake for N seconds; when the daemon exited it
+  also reset the current plan's lid entry to `sleep`, so a temporary request
+  permanently discarded "keep awake with the lid closed". Measured: running
+  `nosleep on --timeout 2` while diagnosing a smoke test changed `planAC.lid` from
+  `nothing` to `sleep`; the app reloaded and absorbed it within 15 seconds, and a
+  later config write made it stick. The timeout now clears the flag without
+  touching the plan. The rule is uniform and asserted: **only an explicit
+  `nosleep off` moves the plan** — every automatic termination (battery, lid
+  deadline, timeout, thermal, the app's own roll-back) leaves the user's setting
+  alone, and each makes its stop stick through its own gate instead.
 
 ### Changed
+
+- **`regress.sh` gained 4 more assertions (99 → 103), and one of them caught a
+  false green.** Three pin the isolation: the script must route every write
+  through the temporary directory, the switch must fall back to the standard path
+  when set to an empty string, and a write into the isolated directory must leave
+  the user's file untouched — the last is the only one that is runtime evidence
+  rather than a reading of the source. The fourth pins `smoke.sh`'s round-trip
+  case, which must both enter and leave the isolated directory, because the cases
+  after it need the real hook files. The first version of the static check passed
+  even with a mutation that put `CFG` back on the user's file: the anchor literal
+  was also written *inside the assertion itself*, so a global replacement changed
+  the string being searched for along with the string it was meant to find.
+  Slicing the assertion's own body out of the searched text was not enough — the
+  anchors are now assembled from fragments, so no complete anchor exists anywhere
+  in the source to be replaced.
+- **`regress.sh` gained 2 more assertions (97 → 99).** One pins the plan rule:
+  every `clearLidAwake` call site except `nosleep off` must pass `touchPlan:
+  false`, and no bare call may exist — a bare call *is* the plan-resetting form.
+  The other pins the battery predicate: one implementation, consulted by both the
+  daemon's heartbeat and the app's start gate, with the old `notifyOnly`-only test
+  gone. Five mutations were run and all five went red. The last two did not at
+  first: the assertion anchored on the function *name*, which also appears in the
+  comments right there, so "the check comes before the release" was trivially
+  true. It now anchors on the full statements.
+- **`docs/CONFIG.md` gained a table of which paths may change the power plan.**
+  The old text claimed the battery guard was unconditional "and independent of
+  `batteryAction`", which was the defect described above written down as if it
+  were the design.
 
 - **`regress.sh` gained 1 more assertion (96 → 97).** It pins the battery guard's
   choice: the daemon must clear the lid-awake state with `touchPlan: false` and
@@ -457,6 +518,22 @@ changed).
   lookup failed (rate limit, offline, CN network) it silently installed an old
   release. Bumped, and the release workflow now fails if the pinned value and
   the tag ever drift apart.
+- **The test suite rewrote the user's own configuration file.** `regress.sh` wrote
+  to the real `config.json` — battery floor, both power plans, `lidTimeout`,
+  `lidOnCommand`, `lidOffCommand`, `timeout` — and restored it from a copy on exit.
+  That restore cannot work while the menu-bar app is running: the app patrols the
+  file every 15 seconds, absorbs the change into memory, and the script's `cp` only
+  changes the file on disk, never the app's copy. The app then writes its in-memory
+  value back on its next save, making the intermediate value permanent — and the
+  *next* run of the script takes its backup from the already-polluted file, so the
+  damage accumulates run over run. Found on a real machine: a user's lid-close
+  command — a 301-character `launchctl` loop that shuts down four local model
+  servers — had been replaced by `echo on`, with `lidTimeout` reset to 0 and
+  `timeout` to a year. Both scripts now copy the configuration into a temporary
+  directory and point the whole process at it with `LIDKEEP_DATA_DIR`, so the
+  user's file is only ever read. `smoke.sh` isolates its configuration round-trip
+  case the same way and switches back afterwards, because the later cases need the
+  real hook files to observe the running app.
 
 ### Changed
 

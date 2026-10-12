@@ -19,10 +19,32 @@ bad()  { fail=$((fail+1)); printf '  ✗ %s\n     → %s\n' "$1" "$2"; }
 sec()  { printf '\n【%s】\n' "$1"; }
 
 [ -x "$B" ] || { echo "先跑 make cli"; exit 1; }
-CFG="$HOME/Library/Application Support/LidKeep/config.json"
-BACKUP=$(mktemp -d)/config.json
-[ -f "$CFG" ] && cp "$CFG" "$BACKUP"
-trap '[ -f "$BACKUP" ] && cp "$BACKUP" "$CFG"' EXIT
+
+# ---------------------------------------------------------------
+# 配置隔离：**本脚本绝不写用户那份 config.json**。
+#
+# 早先的做法是「直接改用户配置 + EXIT 时 cp 还原」。它救不回来：常驻 App 每 15 秒
+# 巡检一次 config.json，把外部改动吸收进内存；脚本末尾的 cp 只改得动文件、改不动
+# App 的内存，于是 App 下一次写盘（换电源、任何一次配置变更）就把脏值固化回来。
+# 实测后果：用户的合盖命令（一条 301 字符的 launchctl 循环）被下面「配置往返」
+# 那组用例擦成 `echo on`，而**下一次跑脚本备份到的已经是脏值** —— 污染跨次累积，
+# 用户毫无察觉。光靠还原是不够的，这是「写错了地方」而不是「还原得太晚」。
+#
+# 现在改成：把用户配置复制进一个临时目录，用 LIDKEEP_DATA_DIR 把**整个进程**
+# 指过去。此后所有读写都落在副本上，用户那份只被读了一次（复制那一下）。
+# 副本与真实配置逐字相同，各用例看到的语义不变。
+REAL_CFG="$HOME/Library/Application Support/LidKeep/config.json"
+_tmpdir="$(mktemp -d)" || { echo "无法创建临时目录，拒绝在用户配置上跑测试" >&2; exit 1; }
+[ -n "$_tmpdir" ] || { echo "临时目录为空，拒绝在用户配置上跑测试" >&2; exit 1; }
+export LIDKEEP_DATA_DIR="$_tmpdir"
+# 守卫：隔离没设上就**绝不继续**。下面每一处写操作都以为自己在副本上跑，
+# 一旦落到用户那份 config.json 上，常驻 App 会把中间态吸收并固化（见上方长注释）。
+# 用「拒绝继续」而不是「报一条 bad」：这条失守时后面每个用例都在污染用户数据，
+# 让它们继续跑没有任何意义。放在自检区之前，是为了半途 abort 也能先喊出来。
+[ -n "${LIDKEEP_DATA_DIR:-}" ] || { echo "配置隔离未生效，拒绝在用户配置上继续" >&2; exit 1; }
+CFG="$LIDKEEP_DATA_DIR/config.json"
+[ -f "$REAL_CFG" ] && cp "$REAL_CFG" "$CFG"
+trap 'rm -rf "${LIDKEEP_DATA_DIR:-}"' EXIT
 
 # python3 只用来构造和读取毒化配置。用 command -v 探测而不是写死路径：
 # 写死会在 CI 和别人机器上直接 command not found —— 而「本机跑得通」
@@ -194,9 +216,9 @@ grep -q 'func cleanConfigTempFiles()' Sources/Shared/Config.swift \
     && ok "清理函数存在" \
     || bad "清理函数" "cleanConfigTempFiles 未找到"
 
-before=$(ls "$HOME/Library/Application Support/LidKeep/" 2>/dev/null | grep -c 'config.json.tmp.' || true)
+before=$(ls "$LIDKEEP_DATA_DIR/" 2>/dev/null | grep -c 'config.json.tmp.' || true)
 "$B" config >/dev/null 2>&1
-after=$(ls "$HOME/Library/Application Support/LidKeep/" 2>/dev/null | grep -c 'config.json.tmp.' || true)
+after=$(ls "$LIDKEEP_DATA_DIR/" 2>/dev/null | grep -c 'config.json.tmp.' || true)
 if [ "$after" -lt "$before" ]; then
     ok "运行一次 config 后清理了孤儿 tmp，$before → ${after}"
 elif [ "$before" -eq 0 ]; then
@@ -789,6 +811,156 @@ PYEOF
     && ok "电量守卫只停守护、不动用户方案（与过热保护同一条规矩）" \
     || bad "电量守卫会把用户的方案永久归位" \
         "位图=${r21}（期望 11：带 touchPlan: false / 没有裸 clearLidAwake()）"
+
+# 22) 「归位方案」只允许一条路径用：用户显式敲的 `nosleep off`。所有**自动**结束
+#     （电量触底 / `--timeout` 到点 / App 按方案收尾 / 过热保护）都必须显式
+#     `touchPlan: false`。判据是「调用点的实参形态」而不是逐个 grep 行号——
+#     裸调用 `clearLidAwake()` 就是默认归位，正是要禁掉的那一种。
+#     实测踩过两次：电量守卫与 `--timeout` 各把用户的方案永久改掉一次。
+r22=$(py - <<'PYEOF'
+import re
+src = open("Sources/CLI/main.swift", encoding="utf-8").read()
+calls = [a.strip() for a in re.findall(r"clearLidAwake\(([^)\n]*)\)", src)]
+calls = [a for a in calls if not a.startswith("touchPlan: Bool")]   # 排除函数定义
+flags = [
+    "touchPlan: false" in calls,                       # 自动路径显式声明不动方案
+    "" not in calls,                                   # 没有裸调用（= 默认归位）
+    [a for a in calls if a not in ("touchPlan: false", "touchPlan: !noTouchPlan")] == [],
+    len(calls) >= 3,                                   # 电量 / --timeout / off 三处都在
+]
+print("".join("1" if f else "0" for f in flags), len(calls))
+PYEOF
+)
+f22=$(printf '%s' "$r22" | cut -d' ' -f1); n22=$(printf '%s' "$r22" | cut -d' ' -f2)
+if [ "$f22" = "1111" ]; then
+    ok "只有用户显式 off 才归位方案（自动结束路径一律不动用户设置）"
+else
+    bad "某条自动结束路径会把用户的方案永久归位" \
+        "位图=${f22}（期望 1111：有显式 false/无裸调用/其余只有 off 那条/至少 3 处）调用点数=${n22}"
+fi
+
+# 23) 电量触底「要不要撤销防睡眠」的判据必须唯一，且三处都按它行事。
+#     原先启动门只豁免 notifyOnly、守护心跳完全不看 batteryAction —— 同一个设置
+#     在两端相反：notifyOnly 下 App 拉起守护、守护 30 秒后自己停掉、App 再拉起（抖动）；
+#     restoreOnly 下用户选的是「防睡眠继续」，守护却在 30 秒内把它停掉。
+r23=$(py - <<'PYEOF'
+shared = open("Sources/Shared/Config.swift", encoding="utf-8").read()
+cli = open("Sources/CLI/main.swift", encoding="utf-8").read()
+bar = open("Sources/Bar/main.swift", encoding="utf-8").read()
+i = cli.index("// 电量守卫："); j = cli.index("if let t = timeout", i)
+g = cli[i:j]
+flags = [
+    shared.count("func batteryReleasesAntiSleep") == 1,          # 唯一实现
+    # 锚点一律用**完整语句**而不是函数名：这段的注释里也出现过 `batteryReleasesAntiSleep`
+    # 与 `clearLidAwake` 的字样（指向它们的说明），只搜名字会命中注释 ——
+    # 「判据在放手之前」会因此永远成立，实测被这条假绿放过一次。
+    "guard batteryReleasesAntiSleep(cfg) else { return }" in g,  # 守护心跳按它行事
+    "guard batteryReleasesAntiSleep(c) else { return false }" in bar,   # 启动门按它行事
+    "== .notifyOnly" not in bar,                                 # 旧的错判据已消失
+    g.index("guard batteryReleasesAntiSleep(cfg) else { return }")
+        < g.index("clearLidAwake(touchPlan: false)"),
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r23" = "11111" ] \
+    && ok "电量触底的放手判据唯一，且守护与 App 都按它行事" \
+    || bad "电量触底的判据在两端不一致" \
+        "位图=${r23}（期望 11111：唯一实现/心跳按它/启动门按它/旧判据已删/判据在放手之前）"
+
+# ---------------------------------------------------------------
+sec "P0 测试不得改写用户的配置"
+
+# 24) 隔离的**代码**必须在：regress.sh 整段跑在临时目录里。
+#     这条防的是「有人把隔离拆了、退回到『改用户配置 + trap 还原』」——
+#     那条路在常驻 App 面前救不回来（App 15 秒内吸收，cp 还原只改得动文件）。
+r24=$(py - <<'PYEOF'
+import re
+src = open("dev-tools/regress.sh", encoding="utf-8").read()
+# 只看断言代码**之前**的部分。
+cut = src.index("# 24) 隔离的")
+body = src[:cut]
+# 锚点一律**拼接**构造，不能直接写字面量。原因有两层，实测各中过一次：
+#   1) 锚点字面量本身也写在断言里 —— 用整份 src 去检查时「存在」永远成立；
+#   2) 更隐蔽的一层：就算切成了 body，一次**全局**变异（把 CFG 改回 REAL_CFG）
+#      会连断言里那份副本一起改掉，于是检查的字符串跟着变、照样成立。
+#      拼接后源码里不再出现完整锚点，全局替换就碰不到它。
+N = "LIDKEEP_DATA" + "_DIR"
+flags = [
+    ("export " + N + "=") in body,                        # 有隔离开关
+    ('CFG="$' + N + '/config.json"') in body,             # CFG 指向隔离目录
+    ("REAL_" + "CFG=") in body,                           # 用户配置只作只读来源
+    not re.search(r'cp\s+\S+\s+"\$REAL_' + r'CFG"', body),  # 没有把副本写回用户配置
+    ("trap 'rm -rf \"${" + N + ":-}\"' EXIT") in body,    # 退出时收走临时目录
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r24" = "11111" ] \
+    && ok "regress.sh 整段跑在隔离目录里（不写用户那份 config.json）" \
+    || bad "regress.sh 会在用户那份 config.json 上做测试" \
+        "位图=${r24}（期望 11111：有开关/CFG 指隔离/只读来源/不回写/退出清理）"
+
+# 25) 隔离开关本身的实现：生效、空值回落、路径逻辑唯一。
+#     `!o.isEmpty` 那一条是实测价值最高的一条：少了它，`LIDKEEP_DATA_DIR=""`
+#     会落到 `"" + "/config.json"` —— 在根目录下读写配置，比不隔离更糟。
+r25=$(py - <<'PYEOF'
+shared = open("Sources/Shared/SystemState.swift", encoding="utf-8").read()
+l10n = open("Sources/Shared/L10n.swift", encoding="utf-8").read()
+flags = [
+    'LIDKEEP_DATA_DIR' in shared,          # 开关存在
+    '!o.isEmpty' in shared,                # 空串必须回落到标准路径
+    'let p = configFile' in l10n,          # L10n 复用「配置在哪」的唯一定义
+    # 不得再自己拼一份：否则测试会「界面语言读用户那份、其余配置读临时那份」
+    'NSHomeDirectory() + "/Library/Application Support' not in l10n,
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r25" = "1111" ] \
+    && ok "配置目录隔离的实现正确（生效/空值回落/路径定义唯一）" \
+    || bad "配置目录隔离的实现有缺口" \
+        "位图=${r25}（期望 1111：有开关/空值回落/L10n 复用/无重复拼接）"
+
+# 26) 隔离的**效果**必须在：在隔离目录里写一次，用户那份必须一字未动。
+#     前面两条都是静态检查，只有这条是运行时证据 —— 判据里同时比对「隔离目录确实
+#     被写了」和「用户那份没变」，缺任一半都会让「根本没写进去」也判绿。
+_iso=$(mktemp -d)
+[ -f "$REAL_CFG" ] && cp "$REAL_CFG" "$_iso/config.json" 2>/dev/null
+_sig() { py -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('lidTimeout'),d.get('timeout'),d.get('lidOnCommand'),d.get('lidOffCommand'))" "$1" 2>/dev/null; }
+_iso_before=$(_sig "$REAL_CFG")
+LIDKEEP_DATA_DIR="$_iso" "$B" config --timeout 777 >/dev/null 2>&1
+_iso_t=$(py -c "import json,sys;print(int(json.load(open(sys.argv[1]))['timeout']))" "$_iso/config.json" 2>/dev/null)
+_iso_after=$(_sig "$REAL_CFG")
+rm -rf "$_iso"
+if [ "$_iso_t" = "777" ] && [ -n "$_iso_before" ] && [ "$_iso_before" = "$_iso_after" ]; then
+    ok "隔离目录里的写入生效，且用户那份 config.json 一字未动"
+else
+    bad "隔离没有真正生效（用户配置可能被改写）" \
+        "隔离目录写入=${_iso_t}（期望 777）用户配置 前=[${_iso_before}] 后=[${_iso_after}]"
+fi
+
+# 27) smoke.sh 的配置读写用例（【3】）必须整段在隔离目录里，且段末切回真实目录
+#     —— 切回是必须的，后面的【13】【14】【16】要读真实的 _sim-* 钩子看 App 反应。
+r27=$(py - <<'PYEOF'
+src = open("dev-tools/smoke.sh", encoding="utf-8").read()
+i = src.index('echo "【3】配置读写往返"')
+j = src.index("# ---------- 4. 电量保护 ----------")
+seg = src[i:j]
+flags = [
+    "export LIDKEEP_DATA_DIR=" in seg,                    # 【3】段切进隔离目录
+    'CFG="$LIDKEEP_DATA_DIR/config.json"' in seg,         # CFG 指向隔离
+    "unset LIDKEEP_DATA_DIR" in seg,                      # 段末撤掉开关
+    'CFG="$_REAL_SUP_DIR/config.json"' in seg,            # 段末切回真实目录
+    seg.index("export LIDKEEP_DATA_DIR=") < seg.index("$B config --battery 35"),
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r27" = "11111" ] \
+    && ok "smoke.sh 的配置读写用例已隔离，且段末切回真实目录" \
+    || bad "smoke.sh 的配置读写用例仍会写用户配置" \
+        "位图=${r27}（期望 11111：有开关/CFG 指隔离/撤开关/切回真实/写入在开关之后）"
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

@@ -15,7 +15,28 @@ import Darwin
 // MARK: - 路径
 let fm = FileManager.default
 let home = NSHomeDirectory()
-let base = home + "/Library/Application Support/LidKeep"
+/// 配置与状态文件的根目录（config.json / 日志 / pid / 状态文件都在这里）。
+///
+/// `LIDKEEP_DATA_DIR` 显式指定时用它，否则用标准位置。存在的唯一理由是**测试隔离**。
+///
+/// 开发脚本要反复改 config.json 才能验证「配置往返」「非法值被拒」这类行为，而这份
+/// config.json 是用户真实在用的。改它会被常驻 App 在 15 秒内当作「外部改动」吸收进
+/// 内存；脚本末尾 `cp` 回去只改得动文件、改不动 App 的内存，于是 App 下一次写盘
+/// （换电源、任何一次配置变更）就把脏值固化回来。实测的后果：用户的合盖命令
+/// （一条 301 字符的 launchctl 循环）被擦成 `echo on`，且下一次跑脚本备份到的
+/// 已是脏值 —— 污染跨次累积，用户毫无察觉。
+///
+/// 有了这个开关，脚本把配置复制到临时目录再指过来，用户那份就完全不在测试射程里。
+///
+/// 只在**显式设置且非空**时生效：默认路径必须与没有这个变量时逐字相同。用户从终端
+/// 敲 App 二进制时终端里任何残留变量都会改变它读哪份配置，这个口子必须窄到只认
+/// 一个明确的名字。
+let base: String = {
+    if let o = ProcessInfo.processInfo.environment["LIDKEEP_DATA_DIR"], !o.isEmpty {
+        return o
+    }
+    return home + "/Library/Application Support/LidKeep"
+}()
 let stateFile = base + "/brightness.state"     // 存在即表示处于黑屏（同时保存待恢复亮度）
 let serviceFile = base + "/service.pid"        // 常驻进程（菜单栏 App 或 CLI 服务）的 pid
 let configFile = base + "/config.json"

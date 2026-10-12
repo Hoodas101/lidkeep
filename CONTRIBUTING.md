@@ -51,7 +51,7 @@ external packages.
 
 ```bash
 make test    # 1. check-l10n.py  — key coverage across all six tables (blocking)
-             # 2. regress.sh     — 97 source-level assertions on the fixes above
+             # 2. regress.sh     — 103 source-level assertions on the fixes above
              # 3. smoke.sh       — end-to-end, real blackout / anti-sleep paths
 ```
 
@@ -93,6 +93,18 @@ the wrong reason. Keep that guard **first** — a script that dies partway never
 reaches a guard placed further down. `smoke.sh` follows the same principle for
 the environment: it pins `LK_SIMULATE_BATTERY`, so a low real battery can't make
 a passing build look broken.
+
+**Tests must not write the user's own configuration.** The file these scripts
+exercise is the one a real user is running on, at a fixed path. Writing to it and
+restoring it afterwards is not a fix: while the menu-bar app is live it re-reads
+that file every 15 seconds and takes the intermediate value into memory, so the
+restore changes the file but not the app — and the app writes its stale value back
+on its next save, making the intermediate value permanent. The next run then takes
+its backup from the already-polluted file, so the damage accumulates. Set
+`LIDKEEP_DATA_DIR` to a temporary directory and the whole process — CLI, daemon
+and all — reads and writes there instead; leave it unset, or empty, for the
+standard location. Both `regress.sh` and the configuration case in `smoke.sh` use
+it, and `regress.sh` refuses to run at all if the switch did not take effect.
 
 ## Localization
 

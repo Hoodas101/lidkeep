@@ -101,6 +101,19 @@ enum BatteryAction: Int, CaseIterable {
     }
 }
 
+/// 电量触底时是否要**撤销防睡眠**。三种取值里只有 `restoreAndRelease` 要放手：
+/// `restoreOnly` 的字面意思是「恢复屏幕，**防睡眠继续**」，`notifyOnly` 是「只提醒，不自动干预」。
+///
+/// 这条判据必须**唯一**。它管着三处、分布在两端：App 的启动门（`batteryBlocksStart`）、
+/// 守护自己的电量心跳（`runNosleepDaemon`）、App 的触底守卫（`scheduleBatteryGuard` 的 switch）。
+/// 前两处原先各写一份、且都写错了 —— 启动门只豁免 `notifyOnly`，心跳则完全不看
+/// `batteryAction`、一律放手。于是同一个设置在两端给出相反行为：`notifyOnly` 下 App 拉起
+/// 守护、守护 30 秒后自己停掉、App 再拉起，形成 30 秒周期的抖动并刷日志；
+/// `restoreOnly` 下用户明明选了「防睡眠继续」，守护却在 30 秒内把它停掉。
+func batteryReleasesAntiSleep(_ c: Config) -> Bool {
+    (BatteryAction(rawValue: c.batteryAction) ?? .restoreOnly) == .restoreAndRelease
+}
+
 struct Config: Codable {
     var keyCode: Int64 = 11                  // B
     var modFlags: UInt64 = MOD_CTRL | MOD_ALT | MOD_CMD   // 默认 ⌃⌥⌘

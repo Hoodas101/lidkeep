@@ -1583,7 +1583,11 @@ final class FlippedView: NSView { override var isFlipped: Bool { true } }
 /// 「只提醒」模式下不拦截——那正是用户选择自己负责的含义。
 func batteryBlocksStart(_ c: Config) -> Bool {
     guard c.batteryFloor > 0 else { return false }
-    if BatteryAction(rawValue: c.batteryAction) ?? .restoreOnly == .notifyOnly { return false }
+    // 只有「恢复屏幕并撤销防睡眠」才该拦。另两档都明确表示不要放手：`restoreOnly`
+    // 是「恢复屏幕，防睡眠继续」，`notifyOnly` 是「只提醒，不自动干预」——
+    // 原先只豁免后者，于是 `restoreOnly` 下启动门拦、守护的心跳却不停，
+    // 「同一个设置结果取决于守护是不是已经在跑」。判据统一在 `batteryReleasesAntiSleep`。
+    guard batteryReleasesAntiSleep(c) else { return false }
     let b = batteryStatus()
     return b.onBattery && b.discharging && b.percent <= c.batteryFloor
 }
