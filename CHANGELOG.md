@@ -51,6 +51,33 @@ changed).
 
 ### Fixed
 
+- **One unreadable read could wipe the entire configuration.** `Config` is
+  written as a whole-file overwrite, and `updateConfig` — the path behind every
+  settings change and behind the app's own update check — is "re-read, change one
+  field, write everything back". Those two facts combine badly: if that re-read
+  ever fails, `loadConfig()` falls back to a fresh default `Config` and the
+  write-back commits it, so **a single transient read failure replaces every
+  setting with factory defaults**. No destructive operation is needed for the
+  failure to happen — an atomic-replace window, a file briefly moved aside, a
+  disk hiccup, a momentary permission error are all enough. This was not
+  hypothetical: on 2026-10-13 the update check, which only meant to bump
+  `lastUpdateCheckAt`, erased a 301-character lid-close command (`launchctl
+  bootout` of four local model services), a 1800-second lid timeout, both power
+  plans (`planAC.lid=nothing` / `planBattery.lid=sleep`) and a battery floor of
+  80 — with no message anywhere. `loadConfig()` now records whether the file
+  existed but could not be read, and `saveConfig()` refuses to write in that
+  case, logging once so a 15-second patrol cannot flood the log. A file that is
+  genuinely absent (first run, or the user deleted it) still gets defaults, as
+  before. `saveConfig()` also returns whether it actually wrote, and the two CLI
+  paths that announce "saved" check it instead of reporting success for a write
+  that was refused.
+- **The log writer existed twice, byte for byte.** `blog()` in the menu bar app
+  and `log()` in the CLI were identical implementations, down to the 256 KiB
+  rotation threshold and the `.old` suffix. The refusal above needs to log from
+  `Sources/Shared/`, where neither private copy is visible, so the writer is now
+  a single `appendLogLine()` in Shared and the two names are one-line forwarders.
+  No call site changed.
+
 - **`--lid-timeout` silently turned a negative value into "no limit."**
   `config --lid-timeout -1` was accepted and stored as `0`, which means unlimited —
   so a mistyped negative produced the exact opposite of what was asked for, with
@@ -158,6 +185,19 @@ changed).
   alone, and each makes its stop stick through its own gate instead.
 
 ### Changed
+
+- **`regress.sh` gained 3 more assertions (103 → 106).** One reads the source:
+  the guard must be declared, set in the fallback branch, cleared on a successful
+  read, and checked in `saveConfig()`. Another is runtime evidence that
+  reproduces the incident — a truncated `config.json` is placed on disk, a
+  "read, change, write" command is run against it, and the file must come back
+  byte-identical with a non-zero exit; its mirror is mandatory, because the same
+  command against a valid file must really store the new value, otherwise "the
+  command never ran" would pass too. The third pins the three places that tell
+  the user "saved": each must branch on what `saveConfig` actually returned.
+  Four mutations confirm them. Deleting the guard, and dropping the fallback
+  record, each turn the first two red; dropping the "clear on success" line turns
+  the first red; and making the refusal report success turns the second red.
 
 - **`regress.sh` gained 4 more assertions (99 → 103), and one of them caught a
   false green.** Three pin the isolation: the script must route every write

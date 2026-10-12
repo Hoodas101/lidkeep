@@ -41,6 +41,27 @@ let stateFile = base + "/brightness.state"     // 存在即表示处于黑屏（
 let serviceFile = base + "/service.pid"        // 常驻进程（菜单栏 App 或 CLI 服务）的 pid
 let configFile = base + "/config.json"
 let logPath = base + "/LidKeep.log"
+
+/// 追加一行日志；超过 256 KiB 时把整份轮转到 `.old`。
+///
+/// Bar 的 `blog` 与 CLI 的 `log` 历史上各写了一份**逐字相同**的实现（连阈值、`.old`
+/// 后缀、`FileHandle` 写法都一样）。下沉到这里的直接动机是 `saveConfig` 也要记日志，
+/// 而它在 Shared 里、拿不到那两端各自私有的函数——再抄第三份正是这个仓库反复踩过的坑
+/// （见 CONTRIBUTING「两端共用的能力一律下沉 Sources/Shared/」）。
+///
+/// 两端的同名函数保留为一行转发，调用点一个都不用动。
+/// 目录懒创建：调用方（尤其 CLI）可能在 base 还不存在时就落盘。
+func appendLogLine(_ s: String) {
+    try? fm.createDirectory(atPath: base, withIntermediateDirectories: true)
+    if let a = try? fm.attributesOfItem(atPath: logPath),
+       let size = a[.size] as? UInt64, size > 262_144 {
+        try? fm.removeItem(atPath: logPath + ".old")
+        try? fm.moveItem(atPath: logPath, toPath: logPath + ".old")
+    }
+    let line = "\(Date()) \(s)\n"
+    if let h = FileHandle(forWritingAtPath: logPath) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+    else { fm.createFile(atPath: logPath, contents: line.data(using: .utf8)) }
+}
 let commandFile = base + "/command"            // CLI → 菜单栏 App 的指令文件（比信号可靠）
 let rejectFile = base + "/reject"              // 关屏被拒（电量过低 / 亮度接口不可用）时回传原因
 let nosleepPidFile = base + "/nosleep.pid"     // 防睡眠守护进程

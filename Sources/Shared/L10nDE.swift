@@ -579,4 +579,5 @@ let L10nDE: [String: String] = [
     " 秒后自动放开": " s bis zur automatischen Freigabe",
     "  合盖执行: ": "  Beim Schließen: ",
     "  开盖执行: ": "  Beim Öffnen: ",
+    "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Fehler: Die Konfigurationsdatei ist vorhanden, lässt sich aber nicht lesen. Der Schreibvorgang wurde abgelehnt, um Ihre Einstellungen nicht zu überschreiben. Bitte reparieren oder löschen Sie die Datei und versuchen Sie es erneut.",
 ]

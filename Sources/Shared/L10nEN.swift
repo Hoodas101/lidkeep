@@ -585,4 +585,5 @@ let L10nEN: [String: String] = [
     " 秒后自动放开": " s until automatic release",
     "  合盖执行: ": "  On lid close: ",
     "  开盖执行: ": "  On lid open: ",
+    "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Error: the config file exists but cannot be parsed, so the write was refused to avoid overwriting your settings. Repair or delete that file and try again.",
 ]

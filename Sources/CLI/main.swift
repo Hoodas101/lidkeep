@@ -41,17 +41,10 @@ let resetDaemon = "/Library/LaunchDaemons/com.lidkeep.nosleep.reset.plist"
 
 try? fm.createDirectory(atPath: base, withIntermediateDirectories: true)
 
-func log(_ s: String) {
-    // 轮转：常驻服务会长期运行，防日志无限增长
-    if let a = try? fm.attributesOfItem(atPath: logPath),
-       let size = a[.size] as? UInt64, size > 262_144 {
-        try? fm.removeItem(atPath: logPath + ".old")
-        try? fm.moveItem(atPath: logPath, toPath: logPath + ".old")
-    }
-    let line = "\(Date()) \(s)\n"
-    if let h = FileHandle(forWritingAtPath: logPath) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
-    else { fm.createFile(atPath: logPath, contents: line.data(using: .utf8)) }
-}
+/// 转发到 Shared 的唯一实现（`appendLogLine`）。
+/// 轮转（256 KiB → `.old`）与 `FileHandle` 写法原来在这里也有一份，与 Bar 的 `blog`
+/// 逐字重复；两处一旦分叉，日志就会出现「谁写的那行会不会被轮转」这种查不清的差异。
+func log(_ s: String) { appendLogLine(s) }
 
 // 真实可执行文件路径（CommandLine.arguments[0] 在经 PATH 调用时不含目录）
 var execBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
@@ -2040,6 +2033,14 @@ case "nosleep":
             print(L("   完成（电池与合盖现已可防睡眠）"))
         }
         var sc = loadConfig()
+        // 读不出来时 sc 是兜底值：下面 ③④ 会拿**默认**的电量下限（20，而不是用户设的值）
+        // 去判断「电量够不够、要不要跳过启动」。用一个错的阈值做保护，恰恰是本程序最初
+        // 要解决的问题（用户报的就是「该省电时没省」）。而且 saveConfig 已被同一条判据
+        // 拦下，继续往下走只会打印一句假的「已开启」。所以在这里停。
+        if configOnDiskUnreadable {
+            print(L("错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。"))
+            exit(1)
+        }
         if sc.autoNosleep {
             print(L("② 关屏联动防睡眠：已开启"))
         } else {
@@ -2298,7 +2299,12 @@ case "plan":
         c.autoNosleep   = p.keepAwake
         c.keepDisplayOn = p.displayOn
         c.lidAwake      = (p.lid == .nothing)
-        saveConfig(c)
+        // 落盘被拒（盘上那份 config.json 存在却读不出来）时必须报错退出：
+        // 继续往下走会 printPlans 出一份「内存里的方案」，用户看到的是从未生效的假结果。
+        guard saveConfig(c) else {
+            print(L("错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。"))
+            exit(1)
+        }
         print((L("电源方案已保存: ") + "\(configFile)"))
     }
     printPlans(c)
@@ -2421,7 +2427,15 @@ case "config":
         print(L("示例: lidkeep config --mods cmd,shift --key 0"))
         exit(1)
     }
-    if args.count > 2 { saveConfig(c); print((L("配置已保存: ") + "\(configFile)")) }
+    if args.count > 2 {
+        // 同上：保存没成功就绝不能打印「已保存」——那是最典型的假成功，
+        // 用户会以为改好了，而盘上仍是旧值（甚至是被拒的默认值）。
+        guard saveConfig(c) else {
+            print(L("错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。"))
+            exit(1)
+        }
+        print((L("配置已保存: ") + "\(configFile)"))
+    }
     var m = ""
     if c.modFlags & MOD_CTRL  != 0 { m += "⌃" }
     if c.modFlags & MOD_ALT   != 0 { m += "⌥" }

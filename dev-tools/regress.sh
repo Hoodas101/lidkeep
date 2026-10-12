@@ -962,6 +962,92 @@ PYEOF
     || bad "smoke.sh 的配置读写用例仍会写用户配置" \
         "位图=${r27}（期望 11111：有开关/CFG 指隔离/撤开关/切回真实/写入在开关之后）"
 
+# 28) 「兜底值不得落盘」的守卫必须在。
+#
+#     对应的是一起真实事故（2026-10-13 00:18）：Bar 的 checkUpdateSilently() 只想
+#     更新 lastUpdateCheckAt 一个字段，而 updateConfig 是「重读 → 改 → 整份写回」。
+#     那次重读恰好没读到盘上的文件，于是**整份默认值**被写了回去 —— 用户 301 字符的
+#     合盖降耗命令、1800 秒合盖超时、planAC.lid=nothing / planBattery.lid=sleep、
+#     电量下限 80 全部归零，且没有任何提示。判据是「盘上**有**文件却读不出来」，
+#     不需要任何破坏性操作就能成立（原子替换窗口、文件被短暂移走、磁盘抖动都够）。
+#
+#     静态部分只证明「机制在」；它到底拦不拦得住，由下一条（运行时复现）负责。
+sec "P0 兜底配置不得覆盖用户的 config.json"
+r28=$(py - <<'PYEOF'
+src = open("Sources/Shared/Config.swift", encoding="utf-8").read()
+# 锚点拼接构造，理由同 24)：一旦有人对全仓库做一次全局改名，
+# 直接写的字面量会连断言里这份副本一起被改掉，检查便恒真。
+F = "configOnDisk" + "Unreadable"
+lines = [l.strip() for l in src.splitlines()]
+flags = [
+    any(l == "private(set) var " + F + " = false" for l in lines),       # 声明
+    any(l == F + " = fm.fileExists(atPath: configFile)" for l in lines), # 兜底分支记录
+    any(l == F + " = false" for l in lines),                             # 读成功时解除
+    any(l == "if " + F + " {" for l in lines),                           # saveConfig 拦截
+    "appendLogLine(" in src,                                             # 拦截时留痕
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r28" = "11111" ] \
+    && ok "兜底配置有「盘上有文件就拒绝落盘」的守卫，且拦截时写日志" \
+    || bad "兜底配置仍会被整份写回，用户的 config.json 可被清零" \
+        "位图=${r28}（期望 11111：声明/兜底记录/成功解除/saveConfig 拦截/留痕）"
+
+# 29) 运行时证据 —— 上一条是静态的，拦不住「机制在但没接上」。
+#     这里直接复现事故：盘上放一份**存在但解析不了**的 config.json，再跑一次
+#     「读 → 改 → 写」（config --battery 就是这条路径，与 Bar 的 patchConfig 同构）。
+#     修复前：默认值整份覆盖，用户内容蒸发；修复后：文件一字未动 + 报错退出。
+#
+#     后半段的**镜像断言**（同一命令在合法文件上必须真的写进去）不能省：只有它能让
+#     「命令根本没跑起来」「exit 非 0 是因为别的错」这类假绿暴露出来。
+#     一真一假两条同时成立，这条判据才算站得住。
+_bad=$(mktemp -d)
+_bad_src='{ "lidOnCommand": "echo 别删我", "lidTimeout": 1800,'
+printf '%s' "$_bad_src" > "$_bad/config.json"        # 截断的 JSON：文件在，解析不了
+LIDKEEP_DATA_DIR="$_bad" "$B" config --battery 55 >"$_bad/out.txt" 2>&1
+_bad_rc=$?
+_bad_after=$(cat "$_bad/config.json")
+_bad_msg=$(tr '\n' ' ' < "$_bad/out.txt")
+rm -rf "$_bad"
+
+_good=$(mktemp -d)
+printf '{}' > "$_good/config.json"
+LIDKEEP_DATA_DIR="$_good" "$B" config --battery 55 >/dev/null 2>&1
+_good_rc=$?
+_good_floor=$(py -c "import json,sys;print(json.load(open(sys.argv[1]))['batteryFloor'])" "$_good/config.json" 2>/dev/null)
+rm -rf "$_good"
+
+if [ "$_bad_after" = "$_bad_src" ] && [ "$_bad_rc" -ne 0 ] \
+   && [ "$_good_floor" = "55" ] && [ "$_good_rc" -eq 0 ]; then
+    ok "解析不了的 config.json 未被默认值覆盖（报错退出），合法文件仍能正常写入"
+else
+    bad "兜底值覆盖了用户的 config.json，或合法文件反而写不进去" \
+        "坏文件 前=[$_bad_src] 后=[$_bad_after] rc=${_bad_rc}；合法文件 batteryFloor=[$_good_floor] rc=${_good_rc}；坏文件输出=[$_bad_msg]"
+fi
+
+# 30) 凡是「落盘之后向用户宣称已保存」的地方，都必须以真实返回值为判据。
+#     假成功比报错更糟：用户以为改好了，而盘上没变（甚至是被拒的默认值）。
+#     三处形态不同，所以分三条判据：config / plan 用 guard saveConfig，nosleep on
+#     用前置的 configOnDiskUnreadable 检查（它读不出配置时连电量阈值都不可信，
+#     必须在做任何判断之前就停，而不是带着一份假配置往下跑）。
+r30=$(py - <<'PYEOF'
+import re
+src = open("Sources/CLI/main.swift", encoding="utf-8").read()
+F = "configOnDisk" + "Unreadable"        # 拼接构造，理由同 24)
+flags = [
+    src.count("guard saveConfig(c) else {") == 2,          # config / plan 两条
+    src.count(F + " {") >= 1,                              # nosleep on 的前置检查
+    not re.search(r"saveConfig\([a-z]+\)\s*;\s*print\(", src),   # 不再有无条件假成功
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r30" = "111" ] \
+    && ok "三处「已保存」提示都以真实落盘结果为判据，没有假成功" \
+    || bad "仍有路径在落盘失败时宣称「已保存」" \
+        "位图=${r30}（期望 111：两处 guard saveConfig/一处前置检查/无分号式假成功）"
+
 # ---------------------------------------------------------------
 printf '\n================================\n'
 printf '通过 %d / 失败 %d\n' "$pass" "$fail"

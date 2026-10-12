@@ -579,4 +579,5 @@ let L10nFR: [String: String] = [
     " 秒后自动放开": " s avant libération automatique",
     "  合盖执行: ": "  À la fermeture : ",
     "  开盖执行: ": "  À l'ouverture : ",
+    "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Erreur : le fichier de configuration existe mais est illisible. L'écriture a été refusée pour ne pas écraser vos réglages. Réparez ou supprimez ce fichier, puis réessayez.",
 ]

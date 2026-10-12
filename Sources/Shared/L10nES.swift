@@ -579,4 +579,5 @@ let L10nES: [String: String] = [
     " 秒后自动放开": " s para la liberación automática",
     "  合盖执行: ": "  Al cerrar la tapa: ",
     "  开盖执行: ": "  Al abrir la tapa: ",
+    "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Error: el archivo de configuración existe pero no se puede analizar. Se rechazó la escritura para no sobrescribir tu configuración. Repara o elimina ese archivo y vuelve a intentarlo.",
 ]

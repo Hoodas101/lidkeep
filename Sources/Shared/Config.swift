@@ -226,17 +226,55 @@ struct Config: Codable {
 // 同样必须是同一份：Bar 与 CLI 共写 config.json，两端格式化方式一旦不同，
 // 文件就会在「一行压缩」与「缩进整齐」之间来回跳，diff 也失去意义。
 
+/// 盘上**有** config.json、但上一次 `loadConfig()` 没能把它读出来（读取失败或解码失败）。
+///
+/// ## 为什么必须有这个标记
+///
+/// `Config` 是**整份覆盖写**，而 `updateConfig`（Bar 侧叫 `patchConfig`）是
+/// 「重读 → 改一个字段 → 整份写回」。两件事合起来有个致命性质：
+/// **只要那次重读走了兜底分支，落盘就会把用户配置整份换成默认值。**
+///
+/// 而「读失败」不需要任何破坏性操作 —— 原子替换窗口、文件被别的进程短暂移走、
+/// 磁盘抖动、权限瞬时异常都够。也就是说：**任何一次瞬时读失败 = 用户配置清零**。
+///
+/// ## 实测代价（2026-10-13 00:18，本机）
+///
+/// Bar 的 `checkUpdateSilently()` 只想更新 `lastUpdateCheckAt` 一个字段，结果用户
+/// 301 字符的合盖降耗命令（launchctl bootout 四个 AI 服务）、1800 秒合盖超时、
+/// `planAC.lid=nothing` / `planBattery.lid=sleep`、电量下限 80 **全部归零，且无任何提示**。
+/// 盘上留下的指纹是 `schemaVersion: 2` + 其余全默认 —— 2 正是下面兜底分支写进去的
+/// （`Config()` 自己的默认值是 0），这是确认走没走兜底的最快判据。
+///
+/// ## 语义
+///
+/// 只有**盘上确实没有**配置文件（首次运行、或用户自己删了）才允许把默认值写下去。
+/// 盘上有文件却没读出来，一律不写：宁可这次改动不生效，也不能让唯一那份配置蒸发。
+///
+/// 只由 `loadConfig()` 更新，所以它描述的是「本次操作所基于的那次读」——所有落盘点
+/// 都是「先 load 再 save」，因此这个语义成立。用户修好文件后，下一次 load 成功即自动解除。
+private(set) var configOnDiskUnreadable = false
+
+/// 因上面那条而拒绝落盘的日志是否已经记过。**必须去重**：Bar 每 15 秒巡检一次配置，
+/// 不去重的话一分钟就能把 256 KiB 的日志刷满，把真正有用的行挤掉。
+private var refusedConfigWriteLogged = false
+
 /// 读取配置。顺带把「缺方案字段 / 方案值是脏的 / timeout 被写成非法值」自愈回盘一次 ——
 /// 只在内存里兜底而不落盘，会让兜底值一直暗中生效，用户永远看不到真实配置。
 func loadConfig() -> Config {
     if let d = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
        var c = try? JSONDecoder().decode(Config.self, from: d) {
+        configOnDiskUnreadable = false
+        refusedConfigWriteLogged = false
         let miss = planFieldsMissing(d)
         if c.migrate(missingAC: miss.ac, missingBattery: miss.battery) { saveConfig(c) }   // 迁移结果落盘
         else if planFieldsNeedRepair(d) { saveConfig(c) }                                   // 脏值落盘修复
         else if timeoutNeedRepair(d) || lidTimeoutNeedRepair(d) { saveConfig(c) }            // 非法超时落盘修复
         return c
     }
+    // 兜底分支。**不能**把「读失败」与「首次运行」混为一谈：盘上有文件却读不出来时，
+    // 这里返回的默认值一旦落盘（updateConfig / patchConfig 正是这么做的），用户配置
+    // 就整份没了。所以只记状态，真正拦截放在 saveConfig。
+    configOnDiskUnreadable = fm.fileExists(atPath: configFile)
     var c = Config(); c.schemaVersion = configSchemaVersion
     return c
 }
@@ -267,17 +305,33 @@ func lidTimeoutNeedRepair(_ d: Data) -> Bool {
 /// （要 spawn 进程，约 1 秒）→ 把开头那份快照 saveConfig 回去」，结果那一秒里 CLI 改过的方案
 /// 被旧快照整份抹掉：用户刚用 `lidkeep plan` 改完，一秒后自己变回去，且毫无提示。
 /// 需要先做耗时动作的，用 `updateConfig` 在**动作之后**重新读改写。
-func saveConfig(_ c: Config) {
+/// 返回是否**真的**落盘了。调用方需要「保存成功」的判据时必须用它：
+/// 被 `configOnDiskUnreadable` 拦下时是 `false`，此时打印「配置已保存」就是假成功。
+/// 不关心结果的调用点可以照旧忽略（`@discardableResult`）。
+@discardableResult
+func saveConfig(_ c: Config) -> Bool {
+    // 兜底值不许落盘，见 configOnDiskUnreadable。放在最前面：写 tmp 再 rename 同样是覆盖，
+    // 连临时文件都不该生成。
+    if configOnDiskUnreadable {
+        if !refusedConfigWriteLogged {
+            refusedConfigWriteLogged = true
+            appendLogLine("配置读取失败（\(configFile) 存在但无法解析），已拒绝用默认值覆盖它。"
+                          + "请修复或删除该文件后重试；在此之前所有改动都不会落盘。")
+        }
+        return false
+    }
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-    guard let d = try? enc.encode(c) else { return }
+    guard let d = try? enc.encode(c) else { return false }
     let tmp = configFile + ".tmp.\(getpid())"
     do {
         try d.write(to: URL(fileURLWithPath: tmp))
         try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tmp)
-        if rename(tmp, configFile) != 0 { try? fm.removeItem(atPath: tmp) }
+        if rename(tmp, configFile) != 0 { try? fm.removeItem(atPath: tmp); return false }
     } catch {
         try? fm.removeItem(atPath: tmp)
+        return false
     }
+    return true
 }
 
 /// 清理遗留的 `config.json.tmp.<pid>`。

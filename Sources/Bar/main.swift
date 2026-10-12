@@ -60,16 +60,9 @@ func loginItemPlist() -> String {
 }
 try? fm.createDirectory(atPath: base, withIntermediateDirectories: true)
 
-func blog(_ s: String) {
-    if let a = try? fm.attributesOfItem(atPath: logPath),
-       let size = a[.size] as? UInt64, size > 262_144 {
-        try? fm.removeItem(atPath: logPath + ".old")
-        try? fm.moveItem(atPath: logPath, toPath: logPath + ".old")
-    }
-    let line = "\(Date()) \(s)\n"
-    if let h = FileHandle(forWritingAtPath: logPath) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
-    else { fm.createFile(atPath: logPath, contents: line.data(using: .utf8)) }
-}
+/// 转发到 Shared 的唯一实现（`appendLogLine`）。保留这个名字是因为它在本文件里有
+/// 86 处调用点；真正的写入逻辑不再在这里，也不该在 CLI 里再有一份。
+func blog(_ s: String) { appendLogLine(s) }
 
 // MARK: - 配置（结构与版本号见 Sources/Shared/Config.swift，两端同一份）
 
