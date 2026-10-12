@@ -411,18 +411,34 @@ fi
 echo
 echo "【7】防睡眠启停与超时自停"
 "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
-"$B" nosleep on --timeout 2 >/dev/null 2>&1
+# 记下**这次**启动的守护 pid，后面只盯它。两件事必须一起解决，缺一个都会偶发假红：
+#   1) 不能问「此刻还有没有守护」——菜单栏 App 常驻时方案要求合盖不睡，巡检会在
+#      15 秒内把守护重新拉起，那是**正确**行为，单点采样有约 1/6 的概率把它判成失败。
+#      （本轮实测踩到，此前一直是偶发。）
+#   2) 不能用固定 sleep 后单点采样——守护启动时要先收掉遗留实例（最多 3 秒），
+#      系统负载高时这段会变长，2 秒的 --timeout 就可能落在采样点之后。
+# 改成「盯本次 pid，轮询到它消失为止」，两个问题一起消失；通常 2.5 秒内就返回。
+# `pid=` 在 6 张语言表里都原样保留（实测 en 也是 "Anti-sleep enabled pid="），
+# 所以这里不依赖 LIDKEEP_LANG。
+on_pid=$("$B" nosleep on --timeout 2 2>&1 | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)
 sleep 0.6
-if "$B" nosleep status 2>/dev/null | grep -q "已开启"; then
+if [ -n "$on_pid" ] && "$B" nosleep status 2>/dev/null | grep -q "已开启"; then
     ok "防睡眠已开启"
 else
     bad "防睡眠未能开启"
 fi
-sleep 2.6
-if "$B" nosleep status 2>/dev/null | grep -q "未开启"; then
-    ok "超时后自动停止"
+stopped=0
+if [ -n "$on_pid" ]; then
+    for _ in $(seq 1 20); do
+        kill -0 "$on_pid" 2>/dev/null || { stopped=1; break; }
+        sleep 0.5
+    done
+fi
+if [ "$stopped" -eq 1 ]; then
+    ok "超时后自动停止（本次启动的守护已退出）"
 else
-    bad "超时后未自动停止"
+    bad "超时后未自动停止" \
+        "pid=${on_pid:-未取到} 仍在运行：超时未生效，或 nosleep on 没拿到本次的 pid"
 fi
 
 # ---------- 8. 合盖熄屏与恢复（模拟合盖，不依赖物理开合盖子） ----------

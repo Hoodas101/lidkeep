@@ -100,9 +100,54 @@ changed).
   called right after a wake — exactly when the SMC connection is prone to having
   gone stale. A failed read now reconnects and retries once, matching what the
   daemon's own `lidClosedHealing()` has always done.
+- **Changing the lid deadline only took effect from the next daemon start.** The
+  deadline is handed to the daemon as a command-line argument when it is spawned
+  and is never re-read, so the settings panel always stopped and restarted the
+  daemon after a change. The other two ways of setting it — `lidkeep config
+  --lid-timeout` and editing `config.json` by hand — arrive through the external
+  config reload, which logged "config reloaded" and left the running daemon on
+  the old value. Set 30 minutes and the machine stayed awake as long as it
+  liked, with a single innocuous line in the log to show for it. The reload path
+  now restarts the daemon when the deadline changes, through the same helper the
+  panel uses, so the two call sites cannot drift apart again — and that helper
+  passes `--no-touch-plan`, because restarting a daemon is not the user changing
+  their mind about the power plan.
+- **The battery guard rewrote the user's power plan.** When the charge reached
+  `batteryFloor` while on battery, the daemon cleared the lid-awake state *and*
+  reset the current plan's lid entry to `sleep` — so one dip to the threshold
+  permanently discarded "keep awake with the lid closed", the very setting the
+  guard exists to protect. It now clears the flag and stops without touching the
+  plan. Nothing has to force the plan back afterwards: the app's own start path
+  is gated on the same three conditions (`on battery`, `discharging`, `at or
+  below the floor`), so it cannot raise the daemon again until the charge
+  recovers — which is exactly why `nosleep off` and `--timeout` *do* need to
+  reset the plan, and this path does not. The thermal guard already had this
+  right (`off --no-persist`); the two sibling guards disagreed.
 
 ### Changed
 
+- **`regress.sh` gained 1 more assertion (96 → 97).** It pins the battery guard's
+  choice: the daemon must clear the lid-awake state with `touchPlan: false` and
+  must not call the plan-resetting form. Reverting it to the bare call, and
+  adding one alongside it, each turn the assertion red.
+- **`regress.sh` gained 3 more assertions (93 → 96), and one older assertion was
+  rewritten to say what it actually checks.** Two of the new ones pin the shape and
+  the ordering of the lid-deadline fix: the restart helper must exist exactly
+  once, the settings panel must delegate to it instead of keeping its own copy,
+  the external reload path must both notice the change and restart, and the
+  restart has to follow `reconcileLidDaemon` — which returns early when the
+  daemon is already up and would otherwise skip past it. All four mutations
+  (restart made plan-touching, panel given its own copy, restart dropped from the
+  reload path, restart moved before the reconcile) turn one of them red. The
+  third new assertion guards the smoke test's own lid-deadline case, which had been flaky: it asked "is there no daemon right now", while a
+  resident menu bar app is *supposed* to bring the daemon back within 15
+  seconds, so a correct restart looked like a failure about one run in six; and
+  it sampled at a fixed 2.6 seconds, which the daemon's start-up hand-off (up to
+  3 seconds of clearing stale instances) could push past. It now watches the pid
+  it started, and polls. The rewritten assertion is the one about the deadline
+  marker: its wording still pointed at `patrolLidDaemon`, where the check used to
+  live before it was consolidated, so a reader sent there would find nothing and
+  conclude the assertion was stale.
 - **`regress.sh` gained 11 more assertions (82 → 93), three of which close holes
   in the smoke tests themselves.** The closed-lid blanking case grepped for a log
   line that only "exits with the lid already open" can print, while the case

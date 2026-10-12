@@ -480,10 +480,19 @@ grep -q 'consumePendingBrightness()' Sources/Bar/main.swift \
     && ok "App 巡检会消费待恢复亮度" \
     || bad "App 侧不消费待恢复亮度" "守护退出后留下的亮度标记没人处理，开盖会黑屏"
 
-# 5) 超时放开后必须挡住巡检的重拉，否则 15 秒后守护被重新拉起，时限形同虚设。
-grep -q 'lidTimeoutFired()' Sources/Bar/main.swift \
-    && ok "App 巡检会避让「本轮已超时放开」" \
-    || bad "超时放开会被巡检当场撤销" "patrolLidDaemon 未检查 lidTimeoutFired"
+# 5) 超时标记必须真的被读，而且**只读一次**。
+#    判据收口在 reconcileLidDaemon 这个唯一入口上（见第 13 条）。早先 patrolLidDaemon
+#    里另有一份副本，本条的措辞也正是照着那份写的；副本搬走之后措辞就指向了一个
+#    早已被刻意删掉的判据 —— 措辞指错比没有措辞更糟：读者会去巡检里找一个不存在的
+#    东西，然后得出「这条断言坏了」的结论，接着把整条删掉。数量断言同时挡住副本长回来。
+n_lf=$(grep -c 'lidTimeoutFired()' Sources/Bar/main.swift)
+n_lf_patrol=$(awk '/private func patrolLidDaemon/{f=1} f&&/^    (private )?func /&&!/patrolLidDaemon/{exit} f' Sources/Bar/main.swift | grep -c 'lidTimeoutFired()')
+if [ "${n_lf:-0}" -eq 1 ] && [ "${n_lf_patrol:-0}" -eq 0 ]; then
+    ok "超时标记只在唯一入口读一次（巡检里没有会重新计时的副本）"
+else
+    bad "超时标记的读取点不唯一" \
+        "Bar/main.swift 里出现 ${n_lf} 次（期望 1），其中 patrolLidDaemon 内 ${n_lf_patrol} 次（期望 0）"
+fi
 
 grep -q 'lidTimeoutFiredTTL' Sources/Shared/SystemState.swift \
     && ok "超时标记带失效期（App 长期不在也不会永久冻结设置）" \
@@ -685,6 +694,101 @@ else
     bad "smoke【6】的断言归属判据不可靠" \
         "差集=${n_diff} 基线行=${ln_base} 开启行=${ln_on}：存在性判据在守护常驻时必然报红、且对空转判绿"
 fi
+
+# 18) 合盖时限是守护的**启动参数**（`--lid-timeout`），运行时不重读 —— 改完必须先停
+#     后起才生效。面板那条路径一直自己做了这件事，而**外部改配置**（`lidkeep config
+#     --lid-timeout N`、手改 config.json）这条路漏了：App 会照常记一行「配置已自动
+#     重载」，守护却仍按旧值跑，用户看到的是「设了时限却从不生效」。
+#     判据是「两个调用点共用同一个实现」—— 任何一处自己写一份就会再次分叉。
+#     一并锁住 `touchPlan: false`：重启的是同一个守护，不该顺手归位用户的电源方案。
+r18=$(py - <<'PYEOF'
+src = open("Sources/Bar/main.swift", encoding="utf-8").read()
+def seg(a, b):
+    i = src.index(a); j = src.index(b, i)
+    return src[i:j]
+defs = src.count("func restartLidDaemonForTimeoutChange")
+impl = seg("func restartLidDaemonForTimeoutChange", "func reconcileLidDaemon")
+ui   = seg("func onLidTimeoutChanged", "private var isDraggingSlider")
+rl   = seg("func reloadConfigIfChanged", "private func pumpCommand")
+flags = [
+    defs == 1,                                      # 唯一实现
+    "setLidAwake(false, touchPlan: false)" in impl, # 重启不动用户方案
+    "restartLidDaemonForTimeoutChange" in ui,       # 面板路径走它
+    "setLidAwake(false" not in ui,                  # 面板不再自己写一份
+    "newCfg.lidTimeout != cfg.lidTimeout" in rl,    # 外部改动被检出
+    "restartLidDaemonForTimeoutChange" in rl,       # 外部改动也重启
+]
+print("".join("1" if f else "0" for f in flags), defs)
+PYEOF
+)
+f18=$(printf '%s' "$r18" | cut -d' ' -f1); d18=$(printf '%s' "$r18" | cut -d' ' -f2)
+if [ "$f18" = "111111" ]; then
+    ok "改合盖时限会重启守护使其生效（面板与外部改配置共用同一实现）"
+else
+    bad "改合盖时限不会生效" \
+        "位图=${f18}（期望 111111：唯一实现/不动方案/面板走它/面板不重复写/检出外部改动/外部改动也重启）定义数=${d18}"
+fi
+
+# 19) 重启必须发生在 reconcile **之后**。reconcile 见守护在跑会直接返回，所以放在它
+#     之前也「能跑」—— 但守护随后会被 reconcile 当成已就绪而跳过，时序就成了
+#     「先起新的、再被旧的顶掉」这类难查的竞态。顺序断言比存在性断言更能钉住意图。
+o19=$(py - <<'PYEOF'
+src = open("Sources/Bar/main.swift", encoding="utf-8").read()
+i = src.index("func reloadConfigIfChanged"); j = src.index("private func pumpCommand", i)
+rl = src[i:j]
+a = rl.find('reconcileLidDaemon(want: p.lid == .nothing, why: "外部改动配置"')
+b = rl.find("restartLidDaemonForTimeoutChange")
+print(1 if (a >= 0 and b > a) else 0)
+PYEOF
+)
+[ "${o19:-0}" -eq 1 ] \
+    && ok "时限重启排在 reconcile 之后（不会与「守护已就绪」的判定抢时序）" \
+    || bad "时限重启与 reconcile 的顺序不对" "找不到「reconcile 在前、restart 在后」的调用次序"
+
+# 20) smoke【7】的超时判据必须盯**本次启动的 pid**，不能问「此刻有没有守护」。
+#     后者在菜单栏 App 常驻时必然不可靠：方案要求合盖不睡，巡检会在 15 秒内把守护
+#     重新拉起 —— 那是**正确**行为，而单点采样会把它判成失败（约 1/6 概率）。
+#     固定 sleep 还有第二个坑：守护启动时要先收掉遗留实例（最多 3 秒），负载高时
+#     2 秒的 --timeout 会落在采样点之后。两种假红本轮都实测踩到过。
+r20=$(py - <<'PYEOF'
+src = open("dev-tools/smoke.sh", encoding="utf-8").read()
+i = src.index('echo "【7】')
+j = src.index("# ---------- 8", i)
+b = src[i:j]
+flags = [
+    'kill -0 "$on_pid"' in b,      # 只盯本次启动的守护
+    "seq 1 20" in b,               # 轮询到它消失，而不是固定 sleep 后单点采样
+    'grep -q "未开启"' not in b,    # 不再问「此刻还有没有守护」
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r20" = "111" ] \
+    && ok "smoke【7】盯本次启动的 pid（不会被巡检的正确重拉判成失败）" \
+    || bad "smoke【7】的超时判据仍会偶发假红" \
+        "位图=${r20}（期望 111：盯本次 pid/轮询/不再问「此刻有没有守护」）"
+
+# 21) 守护的电量守卫必须**只停守护、不动方案**。电量与过热都是瞬时状态，插上电源即恢复；
+#     归位方案意味着「一次电量掉到下限」永久丢掉用户的「合盖不睡」—— 与过热保护走
+#     `off --no-persist` 的承诺自相矛盾（那是一对兄弟守卫，行为必须一致）。
+#     与 `nosleep off` / `--timeout` 不同，这里**不需要**靠清方案阻止重拉：
+#     `batteryBlocksStart()` 用的是同一组判据，电量恢复前 App 根本起不来守护。
+r21=$(py - <<'PYEOF'
+src = open("Sources/CLI/main.swift", encoding="utf-8").read()
+i = src.index("// 电量守卫：")
+j = src.index("if let t = timeout", i)
+g = src[i:j]
+flags = [
+    "clearLidAwake(touchPlan: false)" in g,   # 只停守护
+    "clearLidAwake()" not in g,               # 不把用户的方案归位
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r21" = "11" ] \
+    && ok "电量守卫只停守护、不动用户方案（与过热保护同一条规矩）" \
+    || bad "电量守卫会把用户的方案永久归位" \
+        "位图=${r21}（期望 11：带 touchPlan: false / 没有裸 clearLidAwake()）"
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

@@ -886,12 +886,22 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
 
     // 电量守卫：合盖 + 电池 + 不睡眠是最容易耗尽电量的组合，机器在包里发热直到没电。
     // 所以电量下限对防睡眠同样强制生效（与关屏共用同一阈值）。
+    //
+    // `touchPlan: false`：电量与过热一样是**瞬时**状态，插上电源就恢复，所以只停守护、
+    // 绝不改用户的方案 —— 这与菜单栏 App 的过热保护走 `off --no-persist` 是同一条道理
+    // （见下面 `off` 分支的注释），两个兄弟守卫必须一致。照常清方案的话，用户一次电量
+    // 掉到下限就永久丢掉「合盖不睡」，恰好是这个守卫承诺绝不会发生的事。
+    //
+    // 不动方案也**不会**被巡检当场撤销：`batteryBlocksStart()` 用的是同一组判据
+    // （电池 + 放电 + 低于下限），电量恢复前 App 根本起不来守护，所以这里不需要靠
+    // 「归位方案」来阻止重拉 —— 而 `nosleep off` 与 `--timeout` 两条路径必须清方案，
+    // 正因为它们没有这层前置判据。
     if cfg.batteryFloor > 0 {
         let g = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
             let b = batteryStatus()
             guard b.onBattery, b.discharging, b.percent <= cfg.batteryFloor else { return }
             let m = (L("电量 ") + "\(b.percent)" + L("% 已达下限 ") + "\(cfg.batteryFloor)" + L("%，自动停止防睡眠"))
-            log(m); clearLidAwake(); stop(m, notifyUser: true); exit(0)
+            log(m); clearLidAwake(touchPlan: false); stop(m, notifyUser: true); exit(0)
         }
         RunLoop.main.add(g, forMode: .common)
     }

@@ -497,6 +497,31 @@ final class ScreenController {
         return nil
     }
 
+    /// 合盖时限是守护的**启动参数**（`--lid-timeout`），守护运行时不重读它 ——
+    /// 改完必须先停后起才生效。`nosleep on` 见守护在跑会直接返回，所以「只起」
+    /// 等于什么都没做。
+    ///
+    /// 两个调用点（面板改时限、外部改配置自动重载）共用这一个实现。只要有一处
+    /// 自己写一份，那条路径上就是「配置/界面显示新值、机器仍按旧值跑」的最坏不一致 ——
+    /// 而且日志里只有一次「配置已自动重载」，看不出任何异常。
+    ///
+    /// `touchPlan: false`：这是在重启同一个守护，不是用户改主意，绝不能让
+    /// `nosleep off` 顺手把用户的电源方案归位（见 setLidAwake 的注释）。
+    ///
+    /// 延迟 1 秒再起：`nosleep off` 已经等到旧守护退出，但 pid 文件的接管窗口
+    /// 刻意留了 3 秒，中间让出这段时间再起，免得新守护被当成「还没退干净的旧的」。
+    ///
+    /// 回调参数 = 重启是否成功（守护本来就没在跑也算成功，因为没有过时值需要换掉）。
+    func restartLidDaemonForTimeoutChange(then: ((Bool) -> Void)? = nil) {
+        guard lidDaemonPid() != nil else { then?(true); return }
+        _ = setLidAwake(false, touchPlan: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self else { return }
+            let ok = self.setLidAwake(true) == nil
+            then?(ok)
+        }
+    }
+
     /// 让「合盖守护」与当前方案对齐，并区分守护的归属。
     ///
     /// 判断守护在不在，看的是 pid 文件**而不是** `cfg.lidAwake`：后者只是配置里的标志，
@@ -1425,6 +1450,11 @@ final class ScreenController {
             // 菜单栏也不会给出任何异常提示（hotkeyReady 仍为 true）。
             let keyChanged = newCfg.keyCode != cfg.keyCode || newCfg.modFlags != cfg.modFlags
                 || newCfg.hotkeyEnabled != cfg.hotkeyEnabled
+            // 合盖时限是守护的**启动参数**，改完不重启守护就不生效。面板那条路径
+            // 自己会重启，而这里是**唯一**会静默漏掉它的入口：`lidkeep config
+            // --lid-timeout N`、手改 config.json 都落在这条路径上，日志里却只有一次
+            // 「配置已自动重载」，用户看到的是「设了时限却从不生效」。
+            let lidTimeoutChanged = newCfg.lidTimeout != cfg.lidTimeout
             // 外部（CLI / 手动编辑）可能改动了方案。三布尔是方案的投影，
             // 由常驻进程按自己的电源判断重新推导——否则两端判断不一致时
             // 就会留下「配置写着一套、机器按另一套跑」的分叉状态。
@@ -1441,6 +1471,14 @@ final class ScreenController {
             syncKeepDisplayOn()
             syncKeepAwake()
             reconcileLidDaemon(want: p.lid == .nothing, why: "外部改动配置", wasOurs: wasOurs)
+            // 必须放在 reconcile 之后：它见守护在跑会直接返回，不会为了一个新参数重启它。
+            // 也只在「方案仍要求合盖不睡」时才重启 —— `want` 为假时上面已经把守护停掉了，
+            // 没有过时值需要换掉。`lidDaemonPid()` 一并判在这里，是为了不让日志出现
+            // 「重启守护」而其实一个守护都没有的假线索。
+            if lidTimeoutChanged, p.lid == .nothing, lidDaemonPid() != nil {
+                blog("bar: 合盖时限被外部改动，重启守护使其生效")
+                restartLidDaemonForTimeoutChange()
+            }
             if !cfg.autoNosleep && nosleepOn && nosleepAuto { stopNosleep(L("切换运行方案")) }
             if blacked { scheduleTimeout(); scheduleBatteryGuard() }
             blog("bar: 配置已自动重载 \(hotkeyText(cfg))")
@@ -2311,18 +2349,16 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
 
     /// 合盖时限由守护在**启动时**经命令行参数接收，所以改完必须重启守护才生效。
     /// 不重启的话用户改了时限却看不到任何变化，而界面又显示新值 —— 最坏的那种不一致。
+    /// 重启逻辑与「外部改配置」那条路径共用（见 restartLidDaemonForTimeoutChange）。
     @objc private func onLidTimeoutChanged(_ sender: Any?) {
         cfg.lidTimeout = lidTimeoutChoices[lidTimeoutPop.indexOfSelectedItem].1
         ctl.cfg = cfg
         commit()
         guard ctl.lidOn else { return }
-        _ = ctl.setLidAwake(false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self else { return }
-            if self.ctl.setLidAwake(true) != nil {
-                self.lidTimeoutPop.selectItem(at: self.lidTimeoutChoices.firstIndex {
-                    $0.1 == self.ctl.cfg.lidTimeout } ?? 0)
-            }
+        ctl.restartLidDaemonForTimeoutChange { [weak self] ok in
+            guard let self, !ok else { return }
+            self.lidTimeoutPop.selectItem(at: self.lidTimeoutChoices.firstIndex {
+                $0.1 == self.ctl.cfg.lidTimeout } ?? 0)
         }
     }
     /// 滑块此刻是否正被拖动。
