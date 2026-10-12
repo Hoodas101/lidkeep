@@ -254,9 +254,20 @@ struct Config: Codable {
 /// 都是「先 load 再 save」，因此这个语义成立。用户修好文件后，下一次 load 成功即自动解除。
 private(set) var configOnDiskUnreadable = false
 
-/// 因上面那条而拒绝落盘的日志是否已经记过。**必须去重**：Bar 每 15 秒巡检一次配置，
-/// 不去重的话一分钟就能把 256 KiB 的日志刷满，把真正有用的行挤掉。
-private var refusedConfigWriteLogged = false
+/// 上面那条的日志是否已经记过。**必须去重**：Bar 每 15 秒巡检一次配置，不去重的话
+/// 一分钟就能把 256 KiB 的日志刷满，把真正有用的行挤掉。
+private var unreadableConfigLogged = false
+
+/// 进程内**最后一次成功读到**的配置。读失败时用它兜底，而不是出厂默认 —— 见 `loadConfig`。
+///
+/// 为什么不能只靠 `saveConfig` 的写守卫：读失败的危害不止「被写回盘」。任何
+/// 「loadConfig() → 按配置对齐状态」的路径都会拿兜底值当用户意图去执行动作。
+/// 实测（2026-10-13 01:15）Bar 的 `reloadConfigIfChanged` 把内存里的真实配置换成默认值后，
+/// `patrolLidDaemon` 因为 `planAC.lid` 变成 `sleep` 而早退，`reconcileLidDaemon` 直接
+/// **停掉了合盖守护、复位了 `disablesleep`** —— 用户看到的就是「合盖之后不再降耗」，
+/// 恰好是这个功能存在的理由被抹掉。要修的是「读失败该返回什么」，不是逐个调用点补判据：
+/// 那样漏一处就是一个新缺陷，而这里是**一个点覆盖全部**。
+private var lastGoodConfig: Config? = nil
 
 /// 读取配置。顺带把「缺方案字段 / 方案值是脏的 / timeout 被写成非法值」自愈回盘一次 ——
 /// 只在内存里兜底而不落盘，会让兜底值一直暗中生效，用户永远看不到真实配置。
@@ -264,7 +275,8 @@ func loadConfig() -> Config {
     if let d = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
        var c = try? JSONDecoder().decode(Config.self, from: d) {
         configOnDiskUnreadable = false
-        refusedConfigWriteLogged = false
+        unreadableConfigLogged = false
+        lastGoodConfig = c
         let miss = planFieldsMissing(d)
         if c.migrate(missingAC: miss.ac, missingBattery: miss.battery) { saveConfig(c) }   // 迁移结果落盘
         else if planFieldsNeedRepair(d) { saveConfig(c) }                                   // 脏值落盘修复
@@ -275,6 +287,17 @@ func loadConfig() -> Config {
     // 这里返回的默认值一旦落盘（updateConfig / patchConfig 正是这么做的），用户配置
     // 就整份没了。所以只记状态，真正拦截放在 saveConfig。
     configOnDiskUnreadable = fm.fileExists(atPath: configFile)
+    // 日志记在这里而不是 saveConfig：只读不写的路径（Bar 的 15 秒巡检就是）同样会
+    // 撞上读失败，却一次 saveConfig 都不调 —— 那时用户看到的只是「设置悄悄不生效」。
+    if configOnDiskUnreadable && !unreadableConfigLogged {
+        unreadableConfigLogged = true
+        appendLogLine("配置读取失败（\(configFile) 存在但无法解析）。为免覆盖你的设置，"
+                      + "本次不写入任何配置；修好或删除该文件后即自动恢复。")
+    }
+    // 盘上有文件却读不出来：返回**上一次成功读到的那份**，而不是出厂默认。
+    // 默认值是用户意图的反面，任何「按配置对齐状态」的调用方拿它去执行动作都会做错
+    // （停守护、关防睡眠）。返回旧值则所有调用点天然安全 —— 配置没变，状态就不该变。
+    if configOnDiskUnreadable, let good = lastGoodConfig { return good }
     var c = Config(); c.schemaVersion = configSchemaVersion
     return c
 }
@@ -311,15 +334,8 @@ func lidTimeoutNeedRepair(_ d: Data) -> Bool {
 @discardableResult
 func saveConfig(_ c: Config) -> Bool {
     // 兜底值不许落盘，见 configOnDiskUnreadable。放在最前面：写 tmp 再 rename 同样是覆盖，
-    // 连临时文件都不该生成。
-    if configOnDiskUnreadable {
-        if !refusedConfigWriteLogged {
-            refusedConfigWriteLogged = true
-            appendLogLine("配置读取失败（\(configFile) 存在但无法解析），已拒绝用默认值覆盖它。"
-                          + "请修复或删除该文件后重试；在此之前所有改动都不会落盘。")
-        }
-        return false
-    }
+    // 连临时文件都不该生成。日志已经在 loadConfig 的兜底分支记过，这里不再重复。
+    if configOnDiskUnreadable { return false }
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
     guard let d = try? enc.encode(c) else { return false }
     let tmp = configFile + ".tmp.\(getpid())"

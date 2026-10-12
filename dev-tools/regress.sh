@@ -979,12 +979,22 @@ src = open("Sources/Shared/Config.swift", encoding="utf-8").read()
 # 直接写的字面量会连断言里这份副本一起被改掉，检查便恒真。
 F = "configOnDisk" + "Unreadable"
 lines = [l.strip() for l in src.splitlines()]
+
+
+def body(sig):
+    """取某个函数的函数体。按函数体判而不是按整行字面量判：
+    守卫写成 `if X {` 还是 `if X { return false }` 都是同一件事，
+    钉住行文只会让「把两行合并成一行」这种无害改动把断言打红。"""
+    i = src.index(sig)
+    return src[i:src.index("\nfunc ", i + 10)]
+
+
 flags = [
     any(l == "private(set) var " + F + " = false" for l in lines),       # 声明
     any(l == F + " = fm.fileExists(atPath: configFile)" for l in lines), # 兜底分支记录
     any(l == F + " = false" for l in lines),                             # 读成功时解除
-    any(l == "if " + F + " {" for l in lines),                           # saveConfig 拦截
-    "appendLogLine(" in src,                                             # 拦截时留痕
+    ("if " + F) in body("func saveConfig(_ c: Config) -> Bool {"),        # saveConfig 拦截
+    "appendLogLine(" in body("func loadConfig() -> Config {"),            # 读失败时留痕
 ]
 print("".join("1" if f else "0" for f in flags))
 PYEOF
@@ -1047,6 +1057,53 @@ PYEOF
     && ok "三处「已保存」提示都以真实落盘结果为判据，没有假成功" \
     || bad "仍有路径在落盘失败时宣称「已保存」" \
         "位图=${r30}（期望 111：两处 guard saveConfig/一处前置检查/无分号式假成功）"
+
+# 31) 读失败时必须返回**上一次成功读到的配置**，而不是出厂默认。
+#
+#     只堵「写回盘」是不够的：任何「loadConfig() → 按配置对齐状态」的调用方都会
+#     拿兜底值当用户意图去执行动作。实测（2026-10-13 01:15，本机）Bar 把内存里的
+#     真实配置换成默认值之后，`planAC.lid` 从 nothing 变成 sleep，于是
+#     patrolLidDaemon 早退、reconcileLidDaemon 停掉守护并复位 disablesleep ——
+#     用户看到的正是「合盖之后不再降耗」，恰恰是这个功能存在的理由被抹掉。
+#     修「读失败返回什么」是一个点覆盖全部；逐个调用点补判据则漏一处就多一个缺陷。
+r31=$(py - <<'PYEOF'
+src = open("Sources/Shared/Config.swift", encoding="utf-8").read()
+F = "configOnDisk" + "Unreadable"
+lines = [l.strip() for l in src.splitlines()]
+flags = [
+    any(l == "private var lastGoodConfig: Config? = nil" for l in lines),   # 缓存声明
+    any(l == "lastGoodConfig = c" for l in lines),                          # 成功时记下
+    ("if " + F + ", let good = lastGoodConfig { return good }") in src,     # 失败时用它
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r31" = "111" ] \
+    && ok "读失败时返回上一次成功读到的配置，而不是出厂默认值" \
+    || bad "读失败会返回出厂默认值，按配置对齐状态的调用方将执行错误动作" \
+        "位图=${r31}（期望 111：缓存声明/成功时记下/失败时返回它）"
+
+# 32) Bar 的自动重载在读失败时必须放弃这一轮，而不是把内存里的真实配置换成兜底值。
+#     这一条是上一条在**唯一那个长命进程**里的落点：缓存让 loadConfig 返回旧值，
+#     但重载流程仍会照跑一遍（改内存、打「配置已自动重载」的日志），而日志说重载了
+#     却没读到新东西，正是排查时最容易把人带偏的那种假线索。
+r32=$(py - <<'PYEOF'
+src = open("Sources/Bar/main.swift", encoding="utf-8").read()
+i = src.index("private func reloadConfigIfChanged()")
+seg = src[i:src.index("\n    private func ", i + 10)]
+F = "configOnDisk" + "Unreadable"
+flags = [
+    "var newCfg = loadConfig()" in seg,
+    ("if " + F + " { return }") in seg,
+    seg.index("var newCfg = loadConfig()") < seg.index("if " + F + " { return }"),
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r32" = "111" ] \
+    && ok "Bar 的配置重载在读失败时放弃这一轮（保留内存里的真实配置）" \
+    || bad "Bar 会按兜底值走完整套重载流程（可能停掉守护、关掉防睡眠）" \
+        "位图=${r32}（期望 111：有 loadConfig/有早退/早退在其后）"
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

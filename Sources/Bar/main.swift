@@ -1437,6 +1437,17 @@ final class ScreenController {
               let m = a[.modificationDate] as? Date else { return }
         if let old = configMtime, m > old {
             var newCfg = loadConfig()
+            // 读不出来时**放弃这一轮重载**，而不是把内存里的真实配置换成兜底值。
+            //
+            // 兜底值是「出厂默认」，不是用户的意图。拿它走完下面的对齐流程，会把
+            // 「方案要求合盖不睡」判成「不需要」，于是 reconcileLidDaemon 停掉守护、
+            // syncKeepAwake 关掉防睡眠 —— 用户看到的是「合盖之后不再降耗」，恰恰是
+            // 这个功能存在的理由被抹掉，而日志里只留一句「配置已自动重载」。
+            // 实测：2026-10-13 01:15 本机验证时复现，守护被停、`disablesleep` 被复位。
+            //
+            // 只跳过这一轮：configMtime 不推进，15 秒后文件若已修好就会正常重载；
+            // 期间内存里保留的是上一次成功读到的真实配置，机器照旧按它跑。
+            if configOnDiskUnreadable { return }
             // hotkeyEnabled 也算「需要重装热键」——installHotkey() 正是用它决定注不注册。
             // 只比 keyCode/modFlags 的话，`lidkeep config --hotkey off` 改完盘、App 也重载了
             // 配置，却不会去注销那个已注册的热键：用户以为关掉了，热键仍然生效，

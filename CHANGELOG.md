@@ -71,6 +71,21 @@ changed).
   before. `saveConfig()` also returns whether it actually wrote, and the two CLI
   paths that announce "saved" check it instead of reporting success for a write
   that was refused.
+- **The same fallback also drove the machine's state.** Refusing to *write* the
+  fallback value was only half of it: every caller that reads the config and then
+  aligns the machine to it — the power-source switch, the 15-second daemon patrol,
+  the automatic reload — took the factory defaults for the user's intent. A live
+  check made this concrete. With an unparseable `config.json` on disk,
+  `planAC.lid` read back as `sleep` instead of `nothing`, so `patrolLidDaemon`
+  returned early and `reconcileLidDaemon` **stopped the lid-close daemon and reset
+  `disablesleep`** — the machine lost exactly the protection this feature exists
+  to provide, and the log said only "configuration reloaded". `loadConfig()` now
+  returns the last configuration it read successfully, so a read failure changes
+  nothing about how the machine behaves; patching the callers one by one would
+  have left the next caller broken, whereas this is one point covering all of
+  them. `reloadConfigIfChanged()` additionally skips the round entirely, so the
+  log does not announce a reload that read nothing. Re-run against the fix, the
+  same check leaves the daemon pid untouched and adds exactly one log line.
 - **The log writer existed twice, byte for byte.** `blog()` in the menu bar app
   and `log()` in the CLI were identical implementations, down to the 256 KiB
   rotation threshold and the `.old` suffix. The refusal above needs to log from
@@ -186,18 +201,22 @@ changed).
 
 ### Changed
 
-- **`regress.sh` gained 3 more assertions (103 → 106).** One reads the source:
-  the guard must be declared, set in the fallback branch, cleared on a successful
-  read, and checked in `saveConfig()`. Another is runtime evidence that
-  reproduces the incident — a truncated `config.json` is placed on disk, a
-  "read, change, write" command is run against it, and the file must come back
-  byte-identical with a non-zero exit; its mirror is mandatory, because the same
-  command against a valid file must really store the new value, otherwise "the
-  command never ran" would pass too. The third pins the three places that tell
-  the user "saved": each must branch on what `saveConfig` actually returned.
-  Four mutations confirm them. Deleting the guard, and dropping the fallback
-  record, each turn the first two red; dropping the "clear on success" line turns
-  the first red; and making the refusal report success turns the second red.
+- **`regress.sh` gained 5 more assertions (103 → 108).** Two read the source:
+  the write guard must be declared, set in the fallback branch, cleared on a
+  successful read, and consulted in `saveConfig()`; and a read failure must
+  return the last good configuration rather than defaults. Two more are static
+  pins on the app side — the reload must bail out instead of walking the whole
+  alignment flow with fallback values, and the three CLI messages that tell the
+  user "saved" must branch on what `saveConfig` actually returned. The last is
+  runtime evidence that reproduces the incident — a truncated `config.json` is
+  placed on disk, a "read, change, write" command is run against it, and the file
+  must come back byte-identical with a non-zero exit; its mirror is mandatory,
+  because the same command against a valid file must really store the new value,
+  otherwise "the command never ran" would pass too. Six mutations confirm them:
+  deleting the guard and dropping the fallback record each turn two assertions
+  red; dropping the "clear on success" line, dropping the last-good cache, and
+  removing the reload bail-out each turn one red; and making the refusal report
+  success turns the runtime one red.
 
 - **`regress.sh` gained 4 more assertions (99 → 103), and one of them caught a
   false green.** Three pin the isolation: the script must route every write
