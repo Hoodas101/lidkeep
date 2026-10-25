@@ -10,6 +10,8 @@ changed).
 
 ## [Unreleased]
 
+## [2.2.8] - 2026-10-25
+
 ### Changed
 
 - **Machine state lives in its own file.** `lidAwake` and `lastUpdateCheckAt`
@@ -849,7 +851,8 @@ changed).
 ## [1.1.0] - 2026-09-08
 - Initial release: blank the display while keeping the Mac awake.
 
-[Unreleased]: ../../compare/v2.2.7...HEAD
+[Unreleased]: ../../compare/v2.2.8...HEAD
+[2.2.8]: ../../compare/v2.2.7...v2.2.8
 [2.2.7]: ../../compare/v2.2.6...v2.2.7
 [2.2.6]: ../../compare/v2.2.5...v2.2.6
 [2.2.5]: ../../compare/v2.2.3...v2.2.5
