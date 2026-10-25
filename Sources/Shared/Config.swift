@@ -291,13 +291,18 @@ func loadConfig() -> Config {
                                  lidAwakeLegacy: legacyLid)
         let needWrite = migrated || planFieldsNeedRepair(d)
             || timeoutNeedRepair(d) || lidTimeoutNeedRepair(d)
-        if needWrite {
-            // 先搬状态再写设置：新版 Config 不再编码 lidAwake / lastUpdateCheckAt，
-            // 一旦先写盘，旧值就永久消失（用户的「合盖保持唤醒」会变成关）。
-            seedRuntimeFromConfig(lidAwake: legacyLid,
-                                  lastUpdateCheckAt: legacyLastUpdateCheck(d))
-            saveConfig(c)
-        }
+            || legacyStateKeysPresent(d)
+        // 先搬状态再写设置：新版 Config 不再编码 lidAwake / lastUpdateCheckAt，
+        // 一旦先写盘，旧值就永久消失（用户的「合盖保持唤醒」会变成关）。
+        //
+        // **补种不能挂在 needWrite 下面。** 一份完全合法的 2.2.7 配置不需要重写设置，
+        // 挂在 needWrite 下就意味着升级后 runtime.json 永远不出现，而新版读不到它就
+        // 按默认 false 处理 —— 合盖模式静默变成关，App 还会据此把守护停掉。
+        // 这正是本程序存在的理由被抹掉，日志里却只有一行「配置已自动重载」。
+        // 函数内部有 fileExists 守卫，幂等，所以无条件调用是安全的。
+        seedRuntimeFromConfig(lidAwake: legacyLid,
+                              lastUpdateCheckAt: legacyLastUpdateCheck(d))
+        if needWrite { saveConfig(c) }
         return c
     }
     // 兜底分支。**不能**把「读失败」与「首次运行」混为一谈：盘上有文件却读不出来时，
@@ -346,6 +351,17 @@ func lidTimeoutNeedRepair(_ d: Data) -> Bool {
 func legacyLidAwake(_ d: Data) -> Bool {
     guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
     return o["lidAwake"] as? Bool ?? false
+}
+
+/// 盘上是否还带着已迁往 runtime.json 的旧状态键。
+///
+/// 需要为 true 时重写一次设置，把它们清掉。留着不只是难看：一旦 runtime.json
+/// 被删除或损坏，补种会把这份**陈旧副本**当成升级前的状态读回来，把用户早已
+/// 关掉的合盖模式重新打开。清掉之后，config.json 里不再有状态的第二份拷贝，
+/// 「谁是真值」就只有一个答案。
+func legacyStateKeysPresent(_ d: Data) -> Bool {
+    guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
+    return o["lidAwake"] != nil || o["lastUpdateCheckAt"] != nil
 }
 
 func legacyLastUpdateCheck(_ d: Data) -> Double {

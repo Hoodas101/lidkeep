@@ -24,7 +24,10 @@ changed).
   floor. Existing installs migrate on first read: the old values are copied into
   `runtime.json` **before** the settings file is rewritten, and only when
   `runtime.json` does not exist yet — a second migration would otherwise restore
-  a state the user has since turned off.
+  a state the user has since turned off. Migration is not conditional on the
+  settings file needing repair: an install whose settings were already valid
+  would otherwise never get a `runtime.json`, and closed-lid mode would silently
+  read as off.
 
 ### Added
 

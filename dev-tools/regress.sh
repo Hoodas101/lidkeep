@@ -1191,7 +1191,40 @@ PYEOF
     || bad "旧配置的 lidAwake 覆盖了 runtime.json（用户的关闭状态被翻回开启）" \
         "迁移只应在 runtime.json 不存在时搬一次"
 
-# 37) 两份文件的权限都必须是 0600：合盖命令可能含服务名与路径。
+# 37) 一份**完全合法**的旧配置也必须完成迁移。它不需要重写设置 —— 而 #35 造的
+#     「缺一套方案」正好需要重写，于是补种被挂在 needWrite 下也照样通过。
+#     用户真实的配置就是这一种（schemaVersion 2、两套方案齐全、超时合法）：
+#     若补种依赖重写，升级后 runtime.json 永远不出现，新版按默认 false 读，
+#     合盖模式静默变成关、App 还会据此把守护停掉。
+rm -f "$RT"
+py - "$CFG" <<'PYEOF'
+import json, sys
+json.dump({
+    "schemaVersion": 2, "autoNosleep": False, "keepDisplayOn": False,
+    "lidAwake": True, "lidBlackout": True, "batteryFloor": 80, "batteryAction": 1,
+    "timeout": 43200, "lidTimeout": 1800, "autoCheckUpdate": True,
+    "hotkeyEnabled": True, "keyCode": 11, "modFlags": 1835008, "lang": "auto",
+    "lidOnCommand": "", "lidOffCommand": "", "lastUpdateCheckAt": 1700000000.0,
+    "planAC": {"keepAwake": False, "displayOn": False, "lid": "nothing"},
+    "planBattery": {"keepAwake": False, "displayOn": False, "lid": "sleep"},
+}, open(sys.argv[1], "w"), indent=2, sort_keys=True)
+PYEOF
+"$B" config >/dev/null 2>&1
+r37=$(py - "$RT" "$CFG" <<'PYEOF'
+import json, sys
+rt = json.load(open(sys.argv[1])); cfg = json.load(open(sys.argv[2]))
+print("".join("1" if f else "0" for f in (
+    rt.get("lidAwake") is True,
+    "lidAwake" not in cfg,
+    cfg.get("planAC", {}).get("lid") == "nothing")))
+PYEOF
+)
+[ "$r37" = "111" ] \
+    && ok "设置无需重写时也补种 runtime.json（合法旧配置同样不丢合盖模式）" \
+    || bad "合法旧配置升级后 runtime.json 缺失，合盖模式会静默变成关" \
+        "位图=${r37}（期望 111：状态已搬 / 设置侧已清 / 方案原样保留）"
+
+# 38) 两份文件的权限都必须是 0600：合盖命令可能含服务名与路径。
 p1=$(stat -f %Lp "$CFG" 2>/dev/null)
 p2=$(stat -f %Lp "$RT" 2>/dev/null)
 if [ "$p1" = "600" ] && [ "$p2" = "600" ]; then
@@ -1203,7 +1236,7 @@ fi
 # ---------------------------------------------------------------
 sec "P0-1  配置写锁（flock）"
 
-# 38) 锁必须真的用上，且不能自死锁。三条都是踩过的坑：
+# 39) 锁必须真的用上，且不能自死锁。三条都是踩过的坑：
 #     非阻塞轮询（否则一次卡住的写会让用户的命令永久挂起）、
 #     深度短路（同一进程两个 fd 锁同一文件会互相阻塞，不是重入）、
 #     只用 close 释放（LOCK_UN 会解掉同一 description 上子进程持有的那份）。
@@ -1225,7 +1258,7 @@ PYEOF
     || bad "写锁实现缺一项（可能自死锁、挂起或误放子进程的锁）" \
         "位图=${r38}（期望 1111：LOCK_NB/深度/close/无 LOCK_UN）"
 
-# 39) 锁必须**真的互斥**：另一个进程持有锁时，写配置的命令要等它（上限 500ms），
+# 40) 锁必须**真的互斥**：另一个进程持有锁时，写配置的命令要等它（上限 500ms），
 #     而不是立刻无锁写下去。
 #     判据用**耗时**而不是「并发跑一轮看丢不丢」：后者的竞争窗口只有几毫秒，
 #     8 轮全绿纯属运气 —— 变异验证时把锁整个拿掉，那种写法照样全绿，等于没测。
@@ -1262,7 +1295,7 @@ wait "$holder" 2>/dev/null
     || bad "写命令没有等待别人持有的锁（或等待后放弃了写入）" \
         "位图=${r39}（期望 111：耗时≥0.4s/退出码 0/值已落盘）"
 
-# 40) 原子写：临时文件必须用 O_EXCL 建、权限在创建时一次给定，且名字唯一。
+# 41) 原子写：临时文件必须用 O_EXCL 建、权限在创建时一次给定，且名字唯一。
 #     「先按 umask 建再 chmod」留了一个窗口：同机其他账户能在那段时间读到内容。
 r40=$(py - <<'PYEOF'
 c = open("Sources/Shared/Config.swift", encoding="utf-8").read()
@@ -1280,7 +1313,7 @@ PYEOF
 # ---------------------------------------------------------------
 sec "P0-3  disablesleep 三态（读不出 ≠ 关闭）"
 
-# 41) 返回值必须是 Bool?，且**所有调用点**都显式比较。
+# 42) 返回值必须是 Bool?，且**所有调用点**都显式比较。
 #     裸用布尔值意味着「pmset 读不出状态」被当成「确认关闭」—— 调用方会据此
 #     去做「已经关了，不用复位」这类动作，而真相是没人知道。
 r41=$(py - <<'PYEOF'
@@ -1309,7 +1342,7 @@ PYEOF
 # ---------------------------------------------------------------
 sec "P0-2  系统级开关的持续复核"
 
-# 42) `nosleep on` 之后必须有周期复核：pmset 可以 exit 0 却毫无效果
+# 43) `nosleep on` 之后必须有周期复核：pmset 可以 exit 0 却毫无效果
 #     （另一个 keep-awake 工具每 2 秒改回 0），一次性确认等于没确认。
 r42=$(py - <<'PYEOF'
 src = open("Sources/CLI/main.swift", encoding="utf-8").read()
@@ -1329,7 +1362,7 @@ PYEOF
 # ---------------------------------------------------------------
 sec "P1-1  仿真钩子的作用范围"
 
-# 43) 文件钩子（_sim-battery）只在显式隔离目录下生效。
+# 44) 文件钩子（_sim-battery）只在显式隔离目录下生效。
 #     生产路径下它是配置目录里一个普通文件，同用户任何进程都能写 ——
 #     「往文件里写 15,batt,discharging」就等于替用户触发电量保护。
 r43=$(py - <<'PYEOF'
@@ -1350,7 +1383,7 @@ PYEOF
 # ---------------------------------------------------------------
 sec "P2-5  安装的原子性"
 
-# 44) 安装必须「先装候选、校验、再换名」：原来的 `rm -rf` + `cp -R` 有个窗口
+# 45) 安装必须「先装候选、校验、再换名」：原来的 `rm -rf` + `cp -R` 有个窗口
 #     机器上根本没有 App，cp 失败就留下半装状态，用户只拿到一行 stderr。
 r44=$(py - <<'PYEOF'
 src = open("Makefile", encoding="utf-8").read()
@@ -1369,7 +1402,7 @@ PYEOF
     || bad "安装仍是原地覆盖，或进程判定用了命令行子串匹配" \
         "位图=${r44}（期望 111：候选目录/换名/pkill -x）"
 
-# 45) 孤儿临时文件：两份文件的都要清，**锁文件要留着**。
+# 46) 孤儿临时文件：两份文件的都要清，**锁文件要留着**。
 #     两份文件共用同一套「tmp → fsync → rename」，也就会留下同一类孤儿；
 #     而锁文件一旦被删，下一次锁就落在另一个 inode 上 —— 互斥静默失效，
 #     外部没有任何症状，只有「偶尔丢一次设置」。
