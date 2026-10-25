@@ -1424,6 +1424,30 @@ PYEOF
     || bad "临时文件清理漏了 runtime.json，或把锁文件一起删了" \
         "位图=${r45}（期望 111：config 清/runtime 清/锁还在）"
 
+# 47) smoke 必须备份并还原 runtime.json。
+#     状态搬出 config.json 之后，「只还原 config.json」不再等于「还原用户状态」：
+#     【7】的 `--timeout` 到点自停会清掉 lidAwake（那是正确语义），而它跑在**真实**
+#     目录上（后面的用例要靠真实钩子观察 App 反应，不能整段隔离）。实测：一次
+#     make test 之后日志里出现「合盖模式标志被外部改为关」，App 把守护降级成
+#     caffeinate，约 15 秒后才按方案装回来 —— 那一刻机器是没有合盖保护的。
+#     还原目标还必须是钉死的真实路径：$CFG 会被【3】改指向隔离目录，而那个目录
+#     在 abort 时已被删掉，往它里面 cp 等于什么都没还原。
+r47=$(py - "dev-tools/smoke.sh" <<'PYEOF'
+import sys
+s = open(sys.argv[1]).read()
+# 三条判据都必须是**完整语句**，不能只查文件名：备份行与还原行含有同一个文件名，
+# 只查文件名的话，删掉备份、只留还原，判据照样成立（实测放过了这个变异）。
+print("".join("1" if f else "0" for f in (
+    'cp "$REAL_RT" /tmp/bs_runtime_user_backup.json' in s,
+    'cp /tmp/bs_runtime_user_backup.json "$REAL_RT"' in s,
+    'cp /tmp/bs_cfg_user_backup.json "$REAL_CFG"' in s)))
+PYEOF
+)
+[ "$r47" = "111" ] \
+    && ok "smoke 备份并还原 runtime.json，还原目标是真实路径" \
+    || bad "smoke 没有还原用户的状态文件（跑完测试合盖模式就没了）" \
+        "位图=${r47}（期望 111：有备份/有还原/还原到真实路径）"
+
 # ---------------------------------------------------------------
 printf '\n================================\n'
 printf '通过 %d / 失败 %d\n' "$pass" "$fail"

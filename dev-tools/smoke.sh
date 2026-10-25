@@ -38,6 +38,10 @@ export LK_SIMULATE_BATTERY="${LK_SIMULATE_BATTERY:-95,ac,charging}"
 B="${1:-build/lidkeep}"
 CFG="$HOME/Library/Application Support/LidKeep/config.json"
 SUP_DIR="$(dirname "$CFG")"      # 配置与状态文件同目录（_sim-battery / nosleep.pid 等）
+# 还原目标必须钉死成真实路径，不能用 $CFG：【3】会把 $CFG 指向隔离目录，
+# 若它半途 abort，$CFG 指向的目录已被删掉，还原就会 cp 到一个不存在的地方。
+REAL_CFG="$CFG"
+REAL_RT="$SUP_DIR/runtime.json"
 pass=0; fail=0; skip=0
 # 【15】用的诱饵进程（命令行里带路径字样、可执行文件却不是本程序）。声明在 cleanup 之前，
 # 半途中断时也能被收走，不会留一个 60 秒的 sleep 挂在系统里。
@@ -55,6 +59,10 @@ DECOY_PIDS=""
 # 测试要的只是「清场」，不是「改用户的方案」。这条约束在源码里早有断言
 # （见 regress.sh 的「降级回滚的 nosleep off 带 --no-touch-plan」），脚本自己却漏了。
 cp "$CFG" /tmp/bs_cfg_user_backup.json 2>/dev/null || true
+# 状态文件也要备份：【7】的 `nosleep on --timeout 2` 到点自停会清掉 lidAwake，
+# 那是正确行为（超时结束路径 touchPlan=false，只清标志），但测试不该留下它。
+# 只还原 config.json 已经不够了 —— lidAwake 早就搬出那份文件。
+cp "$REAL_RT" /tmp/bs_runtime_user_backup.json 2>/dev/null || true
 
 # 清场 + 兜底还原。
 # 电量模拟钩子是**上一轮被中断的测试**最可能的残留：留着它，常驻 App 会以为电量只剩
@@ -69,7 +77,13 @@ cleanup() {
     # 隔离目录兜底：若【3】中途 abort，切回真实目录那段没跑到，这里把它收走。
     rm -rf "${LIDKEEP_DATA_DIR:-}"
     if [ -f /tmp/bs_cfg_user_backup.json ]; then
-        cp /tmp/bs_cfg_user_backup.json "$CFG" 2>/dev/null
+        cp /tmp/bs_cfg_user_backup.json "$REAL_CFG" 2>/dev/null
+    fi
+    # 状态同理。不还原就等于「跑一次 make test，用户的合盖模式被关掉」：
+    # App 在跑时它会在 15 秒内按方案把守护装回来（日志里那行「标志被外部改为关」
+    # 就是这一串反应），但 App 没在跑时没有人替它恢复。
+    if [ -f /tmp/bs_runtime_user_backup.json ]; then
+        cp /tmp/bs_runtime_user_backup.json "$REAL_RT" 2>/dev/null
     fi
 }
 trap cleanup EXIT
