@@ -48,13 +48,25 @@ changed).
   middle of a shell command looks fine and breaks it at run time); option-Return
   still inserts one, and clicking away commits.
 
+- **The menu bar menu has seven items instead of eleven.** The status row
+  ("Screen normal") said the same thing as the toggle directly below it, and the
+  menu bar icon already turns into a moon when the display is off — it is gone.
+  Hotkey self-test, open log and view-on-GitHub left too: the self-test is a
+  button in the settings panel, and the other two are once-a-year actions that
+  were taking a permanent line each. The log and the repository are now buttons
+  in the About dialog, which is where you look when something is wrong anyway.
+  "Edit the other plan…" is also gone: it opened the settings panel on whichever
+  page happened to be showing last, so it did not do what its title promised.
+  The one conditional item that stays — the hotkey-broken warning — moved to the
+  top, where an alarm belongs.
+
 ### Fixed
 
 - **No more dark strip down the right edge of the settings window.** This
   machine has no trackpad, so `NSScroller.preferredScrollerStyle` is `.legacy`:
   the scroll view reserved 17pt and drew a full-height dark trough. Scrollers
-  are overlay-style now, and the window is sized from the measured content
-  height (758pt) so the plan page does not scroll at all.
+  are overlay-style now, and the window height comes from the measured content
+  so the plan page does not scroll at all.
 
 - **Indented explanations no longer run past the card's right edge.** Indent is
   a fixed-width spacer, and the label beside it was still sized for the whole

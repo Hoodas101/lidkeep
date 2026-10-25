@@ -2818,7 +2818,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lidItems: [LidAction: NSMenuItem] = [:]
     private var lidRetryItem: NSMenuItem!        // 合盖不睡未生效时的「重试」入口
     private var setupItem: NSMenuItem!
-    private var stateItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var permItem: NSMenuItem!
     private var hotkeyUnavailable = false
@@ -2925,13 +2924,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateSep = .separator()
         updateSep.isHidden = true
         m.addItem(updateSep)
+        // 快捷键坏了才出现的排查入口（平时隐藏）。放在最上面：它是「现在不能用」
+        // 的告警，压在下面就跟一堆开关混在一起，等于没提示。
+        permItem = NSMenuItem(title: "", action: #selector(openAuthorizeFromMenu(_:)), keyEquivalent: "")
+        permItem.target = self
+        permItem.isHidden = true
+        m.addItem(permItem)
         // MARK: 三个核心功能，表述一一对应：
         //   ① 关闭显示器 —— 立即黑屏（机器保持运行）
         //   ② 息屏时不睡眠 —— 每次息屏/关屏期间自动阻止系统睡眠
         //   ③ 合盖后不睡眠 —— 合盖也持续运行（长期模式，重启自动恢复）
-        stateItem = NSMenuItem(title: L("○ 屏幕正常"), action: nil, keyEquivalent: "")
-        m.addItem(stateItem)
-        m.addItem(.separator())
         toggleItem = NSMenuItem(title: L("关闭显示器"), action: #selector(toggle(_:)), keyEquivalent: "")
         toggleItem.target = self
         toggleItem.toolTip = L("立即熄灭屏幕，机器保持运行；再点一次（或按热键）恢复")
@@ -2969,10 +2971,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lidItem.submenu = lidSub
         sub.addItem(lidItem)
-        sub.addItem(.separator())
-        let editOther = NSMenuItem(title: L("编辑另一套方案…"), action: #selector(openSettings(_:)), keyEquivalent: "")
-        editOther.target = self
-        sub.addItem(editOther)
         modeItem.submenu = sub
         modeItem.toolTip = L("按「接通电源 / 使用电池」分别设置，三项可同时开启")
         m.addItem(modeItem)
@@ -2984,22 +2982,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(.separator())
         let set = NSMenuItem(title: L("设置…"), action: #selector(openSettings(_:)), keyEquivalent: ",")
         set.target = self; m.addItem(set)
-        let chk = NSMenuItem(title: L("热键自检"), action: #selector(checkHotkey(_:)), keyEquivalent: "")
-        chk.target = self; m.addItem(chk)
-        permItem = NSMenuItem(title: "", action: #selector(openAuthorizeFromMenu(_:)), keyEquivalent: "")
-        permItem.target = self; m.addItem(permItem)
-        m.addItem(.separator())
         loginItem = NSMenuItem(title: L("登录时启动"), action: #selector(toggleLogin(_:)), keyEquivalent: "")
         loginItem.target = self; m.addItem(loginItem)
-        let log = NSMenuItem(title: L("打开日志"), action: #selector(openLog(_:)), keyEquivalent: "")
-        log.target = self; m.addItem(log)
         m.addItem(.separator())
         let upd = NSMenuItem(title: L("检查更新…"), action: #selector(checkUpdate(_:)), keyEquivalent: "")
         upd.target = self; m.addItem(upd)
         let about = NSMenuItem(title: L("关于 LidKeep"), action: #selector(showAbout(_:)), keyEquivalent: "")
         about.target = self; m.addItem(about)
-        let gh = NSMenuItem(title: L("在 GitHub 上查看"), action: #selector(openGitHub(_:)), keyEquivalent: "")
-        gh.target = self; m.addItem(gh)
         m.addItem(.separator())
         let q = NSMenuItem(title: L("退出"), action: #selector(quit(_:)), keyEquivalent: "q")
         q.target = self; m.addItem(q)
@@ -3015,7 +3004,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.toolTip = hotkeyUnavailable
             ? (L("LidKeep —— 快捷键未生效：") + "\(carbonStatusText(ctl.lastHotkeyStatus))")
             : (L("LidKeep —— 快捷键 ") + "\(hotkeyText(ctl.cfg))" + L("，点击打开菜单"))
-        stateItem.title = blacked ? L("● 屏幕已关闭 · 机器运行中") : L("○ 屏幕正常")
         toggleItem.title = blacked ? (L("恢复显示器  ") + "\(hotkeyText(ctl.cfg))") : (L("关闭显示器  ") + "\(hotkeyText(ctl.cfg))")
         // 电源方案：父项只写一行短状态（例：「状态：电源保持唤醒」），子项按当前那套方案打勾。
         // 旧写法把「电源来源 + 三项摘要 + 生效范围」全串进标题，三项全开时长达 40 余字，
@@ -3283,10 +3271,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             L("开源仓库") + ": github.com/Hoodas101/lidkeep",
         ]
         a.informativeText = lines.joined(separator: "\n")
+        // 菜单里那两项（打开日志 / 在 GitHub 上查看）挪到这里：它们一个月用不上一次，
+        // 占着菜单是纯噪音，但排查问题时又必须有 —— 关于对话框正是这种低频入口的位置。
         a.addButton(withTitle: L("在 GitHub 上查看"))
+        a.addButton(withTitle: L("打开日志"))
         a.addButton(withTitle: L("好"))
-        if a.runModal() == .alertFirstButtonReturn {
-            openGitHub(nil)
+        switch a.runModal() {
+        case .alertFirstButtonReturn: openGitHub(nil)
+        case .alertSecondButtonReturn: openLog(nil)
+        default: break
         }
     }
 
