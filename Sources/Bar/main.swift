@@ -1646,6 +1646,42 @@ final class ScreenController {
 /// 用翻转坐标系的容器把内容钉在顶部。
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+/// 半透明圆角卡片。**不用 NSBox**：
+///
+/// NSBox 的高度靠它的 contentView 反推，而 contentView 用的是 autoresizing 那一套。
+/// 卡片里只要有一个「构建时是空字符串、事后才填文字」的换行标签（状态条的主句、
+/// 热键状态、电量动作说明都是），首轮布局就算成 0 高，之后 `invalidateIntrinsicContentSize`
+/// 也推不动盒子 —— 表现是文字只露出上半截，被卡片边缘切掉。实测截图里就是这样。
+///
+/// 换成一个普通 NSView + 普通约束之后，高度就是「内容 + 内边距」，与任何子视图的
+/// 固有高度同步，不再有第二条计算路径。
+final class CardView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        applyColors()
+    }
+    required init?(coder: NSCoder) { fatalError("未使用 nib") }
+
+    /// 深浅色切换时重算颜色。layer 的 cgColor 不会跟着外观自动变，
+    /// 必须在 viewDidChangeEffectiveAppearance 里重新解析一次。
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    private func applyColors() {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        // 半透明而不是实色：卡片下面就是窗口的毛玻璃，实色会把质感整块盖掉。
+        layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.07)
+                                       : NSColor.white.withAlphaComponent(0.62)).cgColor
+        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+    }
+}
+
 // MARK: - 电池保护：触底时做什么
 
 
@@ -1878,14 +1914,32 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private let labelWidth: CGFloat = 78
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 640),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 760),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = L("LidKeep 设置")
         w.delegate = self
         w.isReleasedWhenClosed = false
         w.center()
 
+        // 毛玻璃：窗口自己不画底，交给 NSVisualEffectView 在**窗口后面**取景。
+        // isOpaque=false + backgroundColor=.clear 是前提——留着实色底，模糊会被整块盖住，
+        // 看起来只是「一块更灰的板子」，而不是玻璃。
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        let fx = NSVisualEffectView()
+        fx.material = .underWindowBackground
+        fx.blendingMode = .behindWindow
+        fx.state = .followsWindowActiveState
+
         let root = NSView()
+        root.translatesAutoresizingMaskIntoConstraints = false
+        fx.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
+            root.topAnchor.constraint(equalTo: fx.topAnchor),
+            root.bottomAnchor.constraint(equalTo: fx.bottomAnchor)
+        ])
 
         segmented = NSSegmentedControl(labels: [L("方案"), L("电池"), L("通用")],
                                        trackingMode: .selectOne,
@@ -1919,7 +1973,11 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 12),
             pageContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
-        w.contentView = root
+        w.contentView = fx
+        // 先把文案灌进去再让窗口显示：首轮布局若发生在「标签还是空字符串」时，
+        // 换行标签算不出高度，卡片会按 0 高排一次版（截图里那条被切掉一半的状态条
+        // 就是这么来的）。同步一次的代价是几毫秒，换来的是首帧就是对的。
+        syncFromConfig()
         showPage(0)
         return w
     }
@@ -2183,22 +2241,17 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         box.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
         return s
     }
-    /// 圆角卡片。填色比窗口背景深一档：够看出边界，又不至于像一块「警告区」。
-    private func card(_ content: NSStackView) -> NSBox {
-        let box = NSBox()
-        box.boxType = .custom
-        box.titlePosition = .noTitle
-        box.fillColor = NSColor.systemGray.withAlphaComponent(0.14)
-        box.borderWidth = 0
-        box.cornerRadius = 10
-        box.contentViewMargins = NSSize(width: 14, height: 13)
+    /// 圆角卡片。内容与卡片之间只有一层约束（内边距 14 / 13），没有 NSBox 的
+    /// contentView 间接层——那一层正是「空标签把卡片高度算成 0」的来源，见 CardView。
+    private func card(_ content: NSStackView) -> NSView {
+        let box = CardView()
         box.translatesAutoresizingMaskIntoConstraints = false
-        box.contentView!.addSubview(content)
+        box.addSubview(content)
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: box.contentView!.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: box.contentView!.trailingAnchor),
-            content.topAnchor.constraint(equalTo: box.contentView!.topAnchor),
-            content.bottomAnchor.constraint(equalTo: box.contentView!.bottomAnchor)
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 13),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -13)
         ])
         return box
     }
