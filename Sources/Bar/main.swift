@@ -1932,9 +1932,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let labelWidth: CGFloat = 78
 
     private func build() -> NSWindow {
-        // 820 是「方案页一次显示完、不用滚」的高度：上一版 780 时实测内容 744pt
-        // （见 --uitest 的布局转储），可视区只有 704，最后那张卡片被窗口下缘切掉半截。
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 820),
+        // 高度按**实测**内容定，不靠估：`--uitest` 的布局转储里，方案页文档视图
+        // 758pt，可视区 = 高度 − 38（分段控件）− 24（控件本身）− 14（间距）。
+        // 840 给出 764 的可视区，刚好装下，滚动条连滑块都不出现。
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 840),
                          styleMask: [.titled, .closable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = L("LidKeep 设置")
@@ -2015,6 +2016,11 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             pageContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
         w.contentView = fx
+        // 宽度钉死 600：滚动条改成覆盖式之后，可视宽度会跟着滚动条样式浮动
+        // （传统滚动条占 17pt、覆盖式不占），而卡片与输入框的宽度是按 600 算的常量。
+        // 不钉的话，同一份代码在不同「显示滚动条」系统设置下会差 17pt，
+        // 表现成「右边空一小条」或「文字溢出卡片」。
+        w.setContentSize(NSSize(width: 600, height: 840))
         // 先把文案灌进去再让窗口显示：首轮布局若发生在「标签还是空字符串」时，
         // 换行标签算不出高度，卡片会按 0 高排一次版（截图里那条被切掉一半的状态条
         // 就是这么来的）。同步一次的代价是几毫秒，换来的是首帧就是对的。
@@ -2045,10 +2051,19 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         stack.addArrangedSubview(group(L("使用电池时"), planRows(
             keep: &battKeepBtn, disp: &battDispBtn, lid: &battLidPop, ac: false)))
 
-        lidBlackoutBtn = checkbox(L("合盖时熄灭内屏"), #selector(onLidBlackoutToggled(_:)))
+        // 标签只写「做什么」，为什么这么做放进下面那句说明：
+        // 「合盖时熄灭内屏」原来有两个读不出来的词——「熄灭」（是把亮度调到 0，
+        // 不是断电）和「内屏」（相对外接屏而言，可这里根本没有第二个屏可对比）。
+        lidBlackoutBtn = checkbox(L("合盖后关掉内屏"), #selector(onLidBlackoutToggled(_:)))
         lidBlackoutBtn.toolTip = L("合盖后把内屏亮度降到 0，开盖自动恢复；由合盖守护执行")
         lidTimeoutPop = popup(lidTimeoutChoices, #selector(onLidTimeoutChanged(_:)))
-        lidTimeoutPop.toolTip = L("到点自动放开，让 Mac 回到默认睡眠")
+        // 「合盖满」不是个词（满什么？），而且 30 分钟之后发生什么没人知道。
+        // 改成一句能直接读通的：合盖超过 [30 分钟] 后允许睡眠。
+        // 这一行原来还有一个 tooltip 解释「到点自动放开」——标签自己说清楚了，
+        // 就不必再让用户把鼠标停上去。
+        let lidTimeoutSuffix = NSTextField(labelWithString: L("后允许睡眠"))
+        lidTimeoutSuffix.font = .systemFont(ofSize: 12)
+        lidTimeoutSuffix.textColor = .secondaryLabelColor
         lidOnCommandField = commandField(#selector(onLidOnCommandChanged(_:)))
         lidOnCommandField.toolTip = L("合盖时以你的用户权限经 /bin/sh -c 执行，30 秒上限；留空则不执行")
         lidOffCommandField = commandField(#selector(onLidOffCommandChanged(_:)))
@@ -2059,10 +2074,12 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         stack.addArrangedSubview(group(L("合盖运行"), stackOf([
             lidBlackoutBtn,
-            formRow(L("合盖满"), lidTimeoutPop),
+            formRow(L("合盖超过"), row([lidTimeoutPop, lidTimeoutSuffix])),
             labeledField(L("合盖执行"), lidOnCommandField),
             labeledField(L("开盖执行"), lidOffCommandField),
-            hint(L("需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
+            // 一句话同时回答两个「为什么」：为什么合盖了还要管屏幕（因为画面没停），
+            // 以及为什么这里改了没反应（因为方案里没开「保持唤醒」）。
+            hint(L("合盖后屏幕会黑掉，但画面仍在渲染——远程桌面照样能用，开盖自动恢复。需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
             row([helperBtn]),
             helperLabel
         ])))
@@ -2304,6 +2321,12 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let sv = NSScrollView()
         sv.hasVerticalScroller = true
         sv.hasHorizontalScroller = false
+        // 覆盖式滚动条 + 自动隐藏。这台机器没有触控板，`NSScroller.preferredScrollerStyle`
+        // 因此是 .legacy：传统滚动条会在右缘占 17pt 并画一条贯穿上下的深色槽。
+        // 内容一旦比可视区高一点点，槽里的滑块就有整屏那么长 —— 用户看到的就是
+        // 「右边有一个黑色的竖条」。覆盖式只在滚动时浮出一小段，不画槽。
+        sv.scrollerStyle = .overlay
+        sv.autohidesScrollers = true
         sv.drawsBackground = false
         sv.borderType = .noBorder
         sv.autoresizingMask = [.width, .height]

@@ -10,6 +10,49 @@ changed).
 
 ## [Unreleased]
 
+### Changed
+
+- **The settings window follows the current design language.** Four tabs became
+  three (Plans / Battery / General) behind a centred segmented control, the
+  explanations moved into tooltips, and the plan summary line became a status
+  strip: a dot, one sentence, and — only when something is not in effect — a
+  second line naming the item and the reason. Cards are 14pt continuous-corner
+  surfaces separated by fill instead of a 0.5pt border, which on a 2x display
+  was a solid 1px line and read as wireframe. The window background is
+  `.hudWindow` glass with a transparent, hidden title bar, so the content
+  extends into the titlebar and the traffic lights float on one surface.
+
+  Note that `.hudWindow` is a *dark* material: the settings window is now dark
+  in light mode too. Letting it follow the system appearance would resolve
+  `labelColor` to black text on dark glass.
+
+- **Two options are renamed so their labels say what they do.** "Blank the
+  built-in display when the lid closes" and "Timeout" became "Turn the internal
+  display off after closing the lid" and "Lid closed for more than *N* — then
+  allow sleep". Neither the old wording nor the old grouping said what happens
+  when the timer expires, which is the one thing a user cannot guess.
+
+- **The two shell-command fields are two lines tall and full width.** A real
+  lid-close command is around 300 characters; a 390pt single-line box showed
+  about forty of them, so checking your own edit meant scrolling the field
+  sideways. Return submits instead of inserting a newline (a newline in the
+  middle of a shell command looks fine and breaks it at run time); option-Return
+  still inserts one, and clicking away commits.
+
+### Fixed
+
+- **No more dark strip down the right edge of the settings window.** This
+  machine has no trackpad, so `NSScroller.preferredScrollerStyle` is `.legacy`:
+  the scroll view reserved 17pt and drew a full-height dark trough. Scrollers
+  are overlay-style now, and the window is sized from the measured content
+  height (758pt) so the plan page does not scroll at all.
+
+- **Indented explanations no longer run past the card's right edge.** Indent is
+  a fixed-width spacer, and the label beside it was still sized for the whole
+  line — 15pt of spacer plus a 532pt label inside a 532pt parent. A `.leading`
+  stack pins only the left edge, so Auto Layout reported nothing and the text
+  simply overflowed.
+
 ## [2.2.8] - 2026-10-25
 
 ### Changed

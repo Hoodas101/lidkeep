@@ -880,7 +880,7 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
         // 早先这里在 !blackoutOn 时直接 close() 掉 SMC，等于用户一关熄屏，
         // 就顺带把「合盖执行命令」和「合盖超时兜底」一起废掉了。
         if !blackoutOn {
-            log(L("lid: 已关闭「合盖时熄灭内屏」，只记录合盖时刻（合盖命令与超时照常生效），不干预屏幕亮度"))
+            log(L("lid: 已关闭「合盖后关掉内屏」，只记录合盖时刻（合盖命令与超时照常生效），不干预屏幕亮度"))
         }
         let nowClosed = lidSMC.lidClosed() == true
         log((L("lid: SMC 合盖检测已启用（当前：") + "\(nowClosed ? L("已合盖") : L("开盖"))" + L("）")))
