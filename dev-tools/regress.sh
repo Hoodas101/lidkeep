@@ -1106,6 +1106,270 @@ PYEOF
         "位图=${r32}（期望 111：有 loadConfig/有早退/早退在其后）"
 
 # ---------------------------------------------------------------
+sec "P2-1  设置与状态分开存（config.json / runtime.json）"
+
+RT="${LIDKEEP_DATA_DIR}/runtime.json"
+
+# 33) 落盘后的 config.json 不得再带 lidAwake / lastUpdateCheckAt。
+#     它们是**机器状态**，混在设置里意味着「记一次更新时间要重写全部设置」——
+#     2026-10-13 那次「配置整份归零」走的就是这条通道。
+"$B" config --timeout 600 >/dev/null 2>&1
+r33=$(py - "$CFG" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("".join("1" if k not in d else "0" for k in ("lidAwake", "lastUpdateCheckAt")))
+PYEOF
+)
+[ "$r33" = "11" ] \
+    && ok "config.json 不再携带 lidAwake / lastUpdateCheckAt" \
+    || bad "设置里仍混着机器状态字段" \
+        "位图=${r33}（期望 11）→ 状态字段应只在 Sources/Shared/RuntimeState.swift"
+
+# 34) 状态要真的落到 runtime.json。plan --lid nothing 是唯一会主动写它的用户命令。
+"$B" plan --lid nothing >/dev/null 2>&1
+r34=$(py - "$RT" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("".join("1" if f else "0" for f in (
+    d.get("lidAwake") is True,
+    isinstance(d.get("lastUpdateCheckAt"), (int, float)))))
+PYEOF
+)
+[ "$r34" = "11" ] \
+    && ok "合盖标志写进了 runtime.json（含 lastUpdateCheckAt）" \
+    || bad "runtime.json 里没有状态字段" "位图=${r34}（期望 11）"
+
+# 35) 旧配置升级：lidAwake 必须被**搬**进 runtime.json，而不是在第一次重写设置时
+#     凭空消失。少了这一步，「开着合盖模式升级上来」的用户会静默变成关。
+#     制造「需要重写设置」的局面（缺一套方案）才能走到迁移分支。
+rm -f "$RT"
+py - "$CFG" <<'PYEOF'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d.pop("planAC", None)
+d["lidAwake"] = True
+d["lastUpdateCheckAt"] = 1700000000.0
+json.dump(d, open(p, "w"), indent=2, sort_keys=True)
+PYEOF
+"$B" config >/dev/null 2>&1
+r35=$(py - "$RT" "$CFG" <<'PYEOF'
+import json, sys
+rt = json.load(open(sys.argv[1])); cfg = json.load(open(sys.argv[2]))
+print("".join("1" if f else "0" for f in (
+    rt.get("lidAwake") is True,
+    rt.get("lastUpdateCheckAt") == 1700000000,
+    "lidAwake" not in cfg)))
+PYEOF
+)
+[ "$r35" = "111" ] \
+    && ok "旧配置的 lidAwake 被搬进 runtime.json（两个字段都在，设置侧已清）" \
+    || bad "旧 lidAwake 在迁移中丢失或被留在设置里" \
+        "位图=${r35}（期望 111：lidAwake/lastUpdateCheckAt/设置侧已清）"
+
+# 36) runtime.json 已存在时，旧配置里的残留值**不得**覆盖它。
+#     这是「只搬一次」的核心：否则用户早已关掉的合盖模式，会因为一次
+#     「补齐方案字段」的整份重写被升级前的旧值重新打开。
+py - "$RT" <<'PYEOF'
+import json, sys
+json.dump({"lidAwake": False, "lastUpdateCheckAt": 0}, open(sys.argv[1], "w"))
+PYEOF
+py - "$CFG" <<'PYEOF'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d.pop("planAC", None); d.pop("planBattery", None)
+d["lidAwake"] = True
+json.dump(d, open(p, "w"), indent=2, sort_keys=True)
+PYEOF
+"$B" config >/dev/null 2>&1
+r36=$(py - "$RT" <<'PYEOF'
+import json, sys
+print("1" if json.load(open(sys.argv[1])).get("lidAwake") is False else "0")
+PYEOF
+)
+[ "$r36" = "1" ] \
+    && ok "runtime.json 已存在时不拿旧配置覆盖它" \
+    || bad "旧配置的 lidAwake 覆盖了 runtime.json（用户的关闭状态被翻回开启）" \
+        "迁移只应在 runtime.json 不存在时搬一次"
+
+# 37) 两份文件的权限都必须是 0600：合盖命令可能含服务名与路径。
+p1=$(stat -f %Lp "$CFG" 2>/dev/null)
+p2=$(stat -f %Lp "$RT" 2>/dev/null)
+if [ "$p1" = "600" ] && [ "$p2" = "600" ]; then
+    ok "config.json 与 runtime.json 权限均为 600"
+else
+    bad "落盘权限不是 600" "config=${p1} runtime=${p2}"
+fi
+
+# ---------------------------------------------------------------
+sec "P0-1  配置写锁（flock）"
+
+# 38) 锁必须真的用上，且不能自死锁。三条都是踩过的坑：
+#     非阻塞轮询（否则一次卡住的写会让用户的命令永久挂起）、
+#     深度短路（同一进程两个 fd 锁同一文件会互相阻塞，不是重入）、
+#     只用 close 释放（LOCK_UN 会解掉同一 description 上子进程持有的那份）。
+r38=$(py - <<'PYEOF'
+src = open("Sources/Shared/Config.swift", encoding="utf-8").read()
+i = src.index("func withConfigLock<T>")
+seg = src[i:src.index("\n}\n", i)]
+flags = [
+    "flock(fd, LOCK_EX | LOCK_NB)" in seg,
+    "if configLockDepth > 0 {" in seg,
+    "defer { close(fd) }" in seg,
+    "flock(fd, LOCK_UN)" not in seg,
+]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r38" = "1111" ] \
+    && ok "写锁：非阻塞轮询 / 深度短路 / 只用 close 释放" \
+    || bad "写锁实现缺一项（可能自死锁、挂起或误放子进程的锁）" \
+        "位图=${r38}（期望 1111：LOCK_NB/深度/close/无 LOCK_UN）"
+
+# 39) 锁必须**真的互斥**：另一个进程持有锁时，写配置的命令要等它（上限 500ms），
+#     而不是立刻无锁写下去。
+#     判据用**耗时**而不是「并发跑一轮看丢不丢」：后者的竞争窗口只有几毫秒，
+#     8 轮全绿纯属运气 —— 变异验证时把锁整个拿掉，那种写法照样全绿，等于没测。
+#     去掉锁之后这条命令约 0.05 秒就返回，与 0.4 秒的门槛相差一个数量级。
+py - "$LIDKEEP_DATA_DIR" <<'PYEOF' &
+import sys, fcntl, time, os
+d = sys.argv[1]
+fd = os.open(os.path.join(d, "config.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(os.path.join(d, "lock-ready"), "w").write("1")
+time.sleep(2.0)
+PYEOF
+holder=$!
+i=0
+while [ ! -f "${LIDKEEP_DATA_DIR}/lock-ready" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i+1))
+done
+r39=$(py - "$B" "$CFG" <<'PYEOF'
+import json, subprocess, sys, time
+t = time.time()
+r = subprocess.run([sys.argv[1], "config", "--timeout", "600"], capture_output=True)
+dt = time.time() - t
+d = json.load(open(sys.argv[2]))
+print("".join("1" if f else "0" for f in (
+    dt >= 0.4,          # 等过锁
+    r.returncode == 0,  # 等不到也不许让用户的命令失败
+    d.get("timeout") == 600)))
+PYEOF
+)
+wait "$holder" 2>/dev/null
+[ "$r39" = "111" ] \
+    && ok "写锁真的互斥（持锁期间写命令会等，超时后仍尽力写入）" \
+    || bad "写命令没有等待别人持有的锁（或等待后放弃了写入）" \
+        "位图=${r39}（期望 111：耗时≥0.4s/退出码 0/值已落盘）"
+
+# 40) 原子写：临时文件必须用 O_EXCL 建、权限在创建时一次给定，且名字唯一。
+#     「先按 umask 建再 chmod」留了一个窗口：同机其他账户能在那段时间读到内容。
+r40=$(py - <<'PYEOF'
+c = open("Sources/Shared/Config.swift", encoding="utf-8").read()
+r = open("Sources/Shared/RuntimeState.swift", encoding="utf-8").read()
+need = "O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o600)"
+flags = [need in c, need in r, "UUID().uuidString" in c, "UUID().uuidString" in r]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r40" = "1111" ] \
+    && ok "两份文件都用 O_EXCL + 0600 + 唯一临时名落盘" \
+    || bad "原子写缺 O_EXCL / 0600 / 唯一名" \
+        "位图=${r40}（期望 1111：Config/Runtime/各自唯一名）"
+
+# ---------------------------------------------------------------
+sec "P0-3  disablesleep 三态（读不出 ≠ 关闭）"
+
+# 41) 返回值必须是 Bool?，且**所有调用点**都显式比较。
+#     裸用布尔值意味着「pmset 读不出状态」被当成「确认关闭」—— 调用方会据此
+#     去做「已经关了，不用复位」这类动作，而真相是没人知道。
+r41=$(py - <<'PYEOF'
+import re
+src = open("Sources/Shared/SystemState.swift", encoding="utf-8").read()
+flags = ["func systemSleepDisabled() -> Bool?" in src]
+bad = []
+for f in ("Sources/CLI/main.swift", "Sources/Bar/main.swift"):
+    for n, line in enumerate(open(f, encoding="utf-8"), 1):
+        if "systemSleepDisabled()" not in line:
+            continue
+        if any(k in line for k in ("== true", "== false", "switch ")):
+            continue
+        bad.append(f.split("/")[-1] + ":" + str(n))
+flags.append(not bad)
+print("".join("1" if f else "0" for f in flags))
+if bad:
+    print("BAD " + " ".join(bad), file=__import__("sys").stderr)
+PYEOF
+)
+[ "$r41" = "11" ] \
+    && ok "三态返回值，且所有调用点都显式比较（无裸布尔用法）" \
+    || bad "systemSleepDisabled 仍是二态或有裸用法" \
+        "位图=${r41}（期望 11：签名 Bool?/调用点全显式）"
+
+# ---------------------------------------------------------------
+sec "P0-2  系统级开关的持续复核"
+
+# 42) `nosleep on` 之后必须有周期复核：pmset 可以 exit 0 却毫无效果
+#     （另一个 keep-awake 工具每 2 秒改回 0），一次性确认等于没确认。
+r42=$(py - <<'PYEOF'
+src = open("Sources/CLI/main.swift", encoding="utf-8").read()
+i = src.index("let watch = Timer.scheduledTimer(withTimeInterval: 10")
+seg = src[i:i + 900]
+flags = ['helperExec("on")' in seg,
+         "systemSleepDisabled() == false" in seg,
+         "systemSleepDisabled() == true" in seg]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r42" = "111" ] \
+    && ok "开启后 10 秒周期复核，被外部改回则重开、重开不了则降级报告" \
+    || bad "系统级开关只做一次性确认" \
+        "位图=${r42}（期望 111：定时器里查现状/重开/复核结果）"
+
+# ---------------------------------------------------------------
+sec "P1-1  仿真钩子的作用范围"
+
+# 43) 文件钩子（_sim-battery）只在显式隔离目录下生效。
+#     生产路径下它是配置目录里一个普通文件，同用户任何进程都能写 ——
+#     「往文件里写 15,batt,discharging」就等于替用户触发电量保护。
+r43=$(py - <<'PYEOF'
+src = open("Sources/Shared/SystemState.swift", encoding="utf-8").read()
+i = src.index("func batteryStatus()")
+seg = src[i:src.index("\n}\n", i)]
+flags = ['let isolated = (env["LIDKEEP_DATA_DIR"]' in seg,
+         "let simFromFile = isolated ?" in seg,
+         seg.index("let isolated = ") < seg.index("let simFromFile = ")]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r43" = "111" ] \
+    && ok "文件仿真钩子只在隔离目录生效（判据在前，读取在后）" \
+    || bad "文件仿真钩子在生产路径下也生效" \
+        "位图=${r43}（期望 111：有 isolated/条件读取/判据在前）"
+
+# ---------------------------------------------------------------
+sec "P2-5  安装的原子性"
+
+# 44) 安装必须「先装候选、校验、再换名」：原来的 `rm -rf` + `cp -R` 有个窗口
+#     机器上根本没有 App，cp 失败就留下半装状态，用户只拿到一行 stderr。
+r44=$(py - <<'PYEOF'
+src = open("Makefile", encoding="utf-8").read()
+i = src.index("\ninstall:")
+seg = src[i:src.index("\nuninstall:", i)]
+calls = [l.strip() for l in seg.splitlines()
+         if l.strip().startswith("pkill") or l.strip().startswith("-pkill")]
+flags = ['"$(DEST).new"' in seg,
+         'mv "$(DEST).new" "$(DEST)"' in seg,
+         bool(calls) and not any(" -f" in l for l in calls)]
+print("".join("1" if f else "0" for f in flags))
+PYEOF
+)
+[ "$r44" = "111" ] \
+    && ok "安装走候选目录 + 校验 + rename，且用 -x 精确匹配进程名" \
+    || bad "安装仍是原地覆盖，或进程判定用了命令行子串匹配" \
+        "位图=${r44}（期望 111：候选目录/换名/pkill -x）"
+
+# ---------------------------------------------------------------
 printf '\n================================\n'
 printf '通过 %d / 失败 %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
