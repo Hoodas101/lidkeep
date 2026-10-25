@@ -1801,14 +1801,12 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private var battValueLabel: NSTextField!
     private var battActionBtns: [NSButton] = []
     // 通用：接通电源 / 使用电池两套方案
-    private var modeBtns: [NSButton] = []
     private var acKeepBtn: NSButton!      // 息屏后保持唤醒（接通电源）
     private var acDispBtn: NSButton!      // 保持屏幕常亮（接通电源）
     private var acLidPop: NSPopUpButton!  // 合盖时（接通电源）
     private var battKeepBtn: NSButton!
     private var battDispBtn: NSButton!
     private var battLidPop: NSPopUpButton!
-    private var planSummaryLabel: NSTextField!
     private var lidBlackoutBtn: NSButton!
     private var lidOnCommandField: NSTextField!    // 合盖时执行的命令
     private var lidOffCommandField: NSTextField!   // 开盖时执行的命令
@@ -1856,118 +1854,211 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         syncFromConfig()
     }
 
-    // MARK: 窗口骨架：分页 + 可滚动
+    // MARK: 窗口骨架：分段控件 + 可滚动页
     //
-    // 原先是 470×830 的单列长窗：八个小节挤在一起、不能滚动，小屏上直接被截断。
-    // 改成 4 个标签页后每页只装一两类设置，且每页可滚动——以后再加设置也不会撑破。
+    // 原来是 NSTabView(.topTabsBezelBorder)：那是 10.9 时代的页签边框，与窗口里
+    // 圆角卡片的视觉语言不一致，且 4 个页签里「其他」只是杂物间（两个开关 +
+    // 一段说教 + 关于）。改成顶部分段控件 + 3 页之后，窗口里只剩三层：
+    // 分段 → 分组标题 → 卡片，扫视路径是一条竖线。
+    //
+    // 收敛的另一半是文字：每个选项后面原来都跟一段 11pt 灰字解释，一屏里七八段
+    // 同重量的小字，读者最后一段也读不进去。现在「为什么」进 toolTip（悬停仍可读），
+    // 卡片里每组最多留一行提示，且只留「不读就会做错」的那一句。
+    private var segmented: NSSegmentedControl!
+    private var pageContainer: NSView!
+    private var pages: [NSView] = []
+    // 状态条：圆点 + 主句 + 异常句
+    private var statusDot: NSView!
+    private var statusTitleLabel: NSTextField!
+    private var statusDetailLabel: NSTextField!
+    private var battActionDetailLabel: NSTextField!
+    /// 卡片内可用宽度：窗口 600 − 页边距 18×2 − 卡片内边距 14×2 = 536，留余量给长英文。
+    private let contentWidth: CGFloat = 500
+    /// formRow 左侧标签宽度。统一成一个数，控件才成一条竖线。
+    private let labelWidth: CGFloat = 78
+
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 560),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 640),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = L("LidKeep 设置")
         w.delegate = self
         w.isReleasedWhenClosed = false
         w.center()
 
-        let tab = NSTabView(frame: NSRect(x: 0, y: 0, width: 560, height: 560))
-        tab.tabViewType = .topTabsBezelBorder
-        tab.autoresizingMask = [.width, .height]
-        tab.addTabViewItem(tabItem(L("通用"), buildGeneralTab()))
-        tab.addTabViewItem(tabItem(L("热键"), buildHotkeyTab()))
-        tab.addTabViewItem(tabItem(L("电池"), buildBatteryTab()))
-        tab.addTabViewItem(tabItem(L("其他"), buildMiscTab()))
-        w.contentView = tab
+        let root = NSView()
+
+        segmented = NSSegmentedControl(labels: [L("方案"), L("电池"), L("通用")],
+                                       trackingMode: .selectOne,
+                                       target: self, action: #selector(onSegmentChanged(_:)))
+        segmented.segmentStyle = .rounded
+        segmented.selectedSegment = 0
+        segmented.translatesAutoresizingMaskIntoConstraints = false
+
+        pageContainer = NSView()
+        pageContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        pages = [buildPlanPage(), buildBatteryPage(), buildGeneralPage()]
+        for p in pages {
+            p.translatesAutoresizingMaskIntoConstraints = false
+            pageContainer.addSubview(p)
+            NSLayoutConstraint.activate([
+                p.leadingAnchor.constraint(equalTo: pageContainer.leadingAnchor),
+                p.trailingAnchor.constraint(equalTo: pageContainer.trailingAnchor),
+                p.topAnchor.constraint(equalTo: pageContainer.topAnchor),
+                p.bottomAnchor.constraint(equalTo: pageContainer.bottomAnchor)
+            ])
+        }
+
+        root.addSubview(segmented)
+        root.addSubview(pageContainer)
+        NSLayoutConstraint.activate([
+            segmented.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            segmented.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            pageContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            pageContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 12),
+            pageContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        ])
+        w.contentView = root
+        showPage(0)
         return w
     }
 
-    // MARK: 通用
-    private func buildGeneralTab() -> NSView {
-        let stack = column()
+    @objc private func onSegmentChanged(_ sender: NSSegmentedControl) {
+        showPage(sender.selectedSegment)
+    }
 
-        // —— 电源方案：接通电源 / 使用电池两套，各自三个互不排斥的开关。
-        //    借鉴 Windows「电源选项」：拔插电源是两种截然不同的场景，不该共用一套设置。
-        //    「息屏后保持唤醒」与「合盖时：保持唤醒」可以同时开——前者管息屏期间
-        //    的系统睡眠，后者管合盖这个动作，本来就是两件事。
+    private func showPage(_ i: Int) {
+        guard i >= 0, i < pages.count else { return }
+        for (j, p) in pages.enumerated() { p.isHidden = (j != i) }
+        segmented.selectedSegment = i
+    }
+
+    // MARK: 方案
+    private func buildPlanPage() -> NSView {
+        let stack = column()
+        stack.addArrangedSubview(statusCard())
+
+        // 接通电源 / 使用电池两套：拔插电源是两种场景，不该共用一套设置。
+        // 三项互不排斥——前两项一个管系统睡眠、一个管显示器睡眠，合盖行为独立于两者。
         stack.addArrangedSubview(group(L("接通电源时"), planRows(
             keep: &acKeepBtn, disp: &acDispBtn, lid: &acLidPop, ac: true)))
         stack.addArrangedSubview(group(L("使用电池时"), planRows(
             keep: &battKeepBtn, disp: &battDispBtn, lid: &battLidPop, ac: false)))
 
-        // 摘要直接作为页面说明行，不进分组盒：单行 label 独占一个 box 时
-        // 高度会被算成 0、文字向上溢出与组标题重叠（截图核验实测，换 label 类型也一样）。
-        let onBatInit = onBatteryNow()
-        let initCfg = loadConfig()
-        let initPlan = onBatInit ? initCfg.planBattery : initCfg.planAC
-        // 摘要行必须能**换行**：英文文案在「三项全开」时约 479pt，超过卡内 440pt
-        // 可用宽度，单行 label 会把尾巴直接截掉（实测：中文 358pt 安全、英文超 39pt）。
-        // wrapLabel 内部已把宽度钉死 440，换行高度才算得准。
-        planSummaryLabel = wrapLabel(L("当前：") + powerSourceTitle(battery: onBatInit)
-                                     + L(" —— ") + initPlan.summary)
-        stack.addArrangedSubview(planSummaryLabel)
-
-        // —— 合盖运行的共同设置（不区分电源来源）
-        lidBlackoutBtn = NSButton(checkboxWithTitle: L("合盖时熄灭内屏"), target: self, action: #selector(onLidBlackoutToggled(_:)))
-        let helperRow = NSStackView(); helperRow.orientation = .horizontal; helperRow.spacing = 10
+        lidBlackoutBtn = checkbox(L("合盖时熄灭内屏"), #selector(onLidBlackoutToggled(_:)))
+        lidBlackoutBtn.toolTip = L("合盖后把内屏亮度降到 0，开盖自动恢复；由合盖守护执行")
+        lidTimeoutPop = popup(lidTimeoutChoices, #selector(onLidTimeoutChanged(_:)))
+        lidTimeoutPop.toolTip = L("到点自动放开，让 Mac 回到默认睡眠")
+        lidOnCommandField = commandField(#selector(onLidOnCommandChanged(_:)))
+        lidOnCommandField.toolTip = L("合盖时以你的用户权限经 /bin/sh -c 执行，30 秒上限；留空则不执行")
+        lidOffCommandField = commandField(#selector(onLidOffCommandChanged(_:)))
+        lidOffCommandField.toolTip = L("开盖时执行；合盖周期结束时只触发一次，不会重复")
         helperBtn = NSButton(title: L("安装提权助手…"), target: self, action: #selector(onInstallHelper(_:)))
-        helperRow.addArrangedSubview(helperBtn)
+        helperBtn.controlSize = .small
         helperLabel = wrapLabel("")
 
-        // 合盖 / 开盖两条命令：守护以**当前用户权限**经 /bin/sh -c 执行，
-        // 典型用法是「合盖时把本地大模型停掉、开盖再拉起来」这类降耗动作。
-        lidOnCommandField = commandField(#selector(onLidOnCommandChanged(_:)))
-        lidOffCommandField = commandField(#selector(onLidOffCommandChanged(_:)))
-
-        lidTimeoutPop = NSPopUpButton(frame: .zero, pullsDown: false)
-        lidTimeoutPop.addItems(withTitles: lidTimeoutChoices.map { $0.0 })
-        lidTimeoutPop.target = self; lidTimeoutPop.action = #selector(onLidTimeoutChanged(_:))
-
-        let lidViews: [NSView] = [
+        stack.addArrangedSubview(group(L("合盖运行"), stackOf([
             lidBlackoutBtn,
+            formRow(L("合盖满"), lidTimeoutPop),
             formRow(L("合盖执行"), lidOnCommandField),
             formRow(L("开盖执行"), lidOffCommandField),
-            formRow(L("合盖满"), lidTimeoutPop),
-            wrapLabel(L("需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
-            wrapLabel(L("命令以你的用户权限执行，与在终端里敲一条等价。到点自动放开，让 Mac 回到默认睡眠。")),
-            helperRow, helperLabel
-        ]
-        stack.addArrangedSubview(group(L("合盖运行"), stackOf(lidViews)))
-
-        // —— 恢复后的亮度
-        restorePop = NSPopUpButton(frame: .zero, pullsDown: false)
-        restorePop.addItems(withTitles: [L("恢复到关屏前的亮度"), L("固定为")])
-        restorePop.target = self; restorePop.action = #selector(onRestoreModeChanged(_:))
-
-        let sliderRow = NSStackView(); sliderRow.orientation = .horizontal; sliderRow.spacing = 8
-        restoreSlider = NSSlider(value: 50, minValue: 5, maxValue: 100, target: self, action: #selector(onSliderChanged(_:)))
-        restoreSlider.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        restoreValueLabel = NSTextField(labelWithString: "50%")
-        restoreValueLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        restoreValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        sliderRow.addArrangedSubview(restoreSlider)
-        sliderRow.addArrangedSubview(restoreValueLabel)
-
-        // 缩进到与上方「策略」弹窗左缘对齐（标签 66 + 间距 12）
-        let alignedSlider = NSStackView(); alignedSlider.orientation = .horizontal; alignedSlider.spacing = 0
-        let pad = NSView(); pad.widthAnchor.constraint(equalToConstant: 78).isActive = true
-        alignedSlider.addArrangedSubview(pad)
-        alignedSlider.addArrangedSubview(sliderRow)
-
-        stack.addArrangedSubview(group(L("恢复后的亮度"), stackOf([
-            formRow(L("策略"), restorePop),
-            alignedSlider
+            hint(L("需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
+            row([helperBtn]),
+            helperLabel
         ])))
 
         return scrollable(stack)
     }
 
-    // MARK: 热键
-    private func buildHotkeyTab() -> NSView {
+    /// 顶部状态条：一眼回答「此刻按哪套在跑、有没有东西没生效」。
+    ///
+    /// 原来这一行是灰色正文里的一句「当前：接通电源 —— …」，与下面的说明文字
+    /// 同色同号；真出问题时（助手没装、电量拦住）那半句也只是接在后面，读者扫不到。
+    /// 现在拆成「圆点 + 主句 + 异常句」：正常时只有一行绿点，异常时圆点转橙、
+    /// 第二行列出**具体哪一项没生效**，不占常驻空间。
+    private func statusCard() -> NSView {
+        statusDot = NSView()
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 3.5
+        statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusDot.widthAnchor.constraint(equalToConstant: 7),
+            statusDot.heightAnchor.constraint(equalToConstant: 7)
+        ])
+
+        statusTitleLabel = NSTextField(wrappingLabelWithString: "")
+        statusTitleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        statusTitleLabel.textColor = .labelColor
+        statusTitleLabel.preferredMaxLayoutWidth = contentWidth - 24
+        statusTitleLabel.widthAnchor.constraint(equalToConstant: contentWidth - 24).isActive = true
+
+        statusDetailLabel = hint("")
+        statusDetailLabel.textColor = .systemOrange
+        statusDetailLabel.isHidden = true
+
+        let head = row([statusDot, statusTitleLabel])
+        head.alignment = .centerY
+        // 第二行与主句文字左对齐：缩进 = 圆点 7 + 行内间距 8
+        let detailRow = indentBy(statusDetailLabel, 15)
+        detailRow.isHidden = false
+
+        let content = NSStackView(views: [head, detailRow])
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 4
+        content.translatesAutoresizingMaskIntoConstraints = false
+        return card(content)
+    }
+
+    // MARK: 电池
+    private func buildBatteryPage() -> NSView {
         let stack = column()
 
-        hkEnableBtn = NSButton(checkboxWithTitle: L("启用全局热键"), target: self, action: #selector(onHotkeyEnabledToggled(_:)))
-        hkRecorder = HotkeyRecorder(frame: NSRect(x: 0, y: 0, width: 300, height: 28))
+        battSlider = NSSlider(value: 20, minValue: 0, maxValue: 100, target: self,
+                              action: #selector(onBatterySliderChanged(_:)))
+        battSlider.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        battSlider.toolTip = L("接电源时不干预；拖到 0 不限制")
+        battValueLabel = NSTextField(labelWithString: "20%")
+        battValueLabel.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        battValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        battValueLabel.alignment = .right
+
+        stack.addArrangedSubview(group(L("电量保护"), stackOf([
+            formRow(L("阈值"), row([battSlider, battValueLabel])),
+            hint(L("用电池放电时，降到这个数值就触发下面的动作；拖到 0 不限制。接电源时不干预。"))
+        ])))
+
+        // 三个动作只显示**当前选中**那一个的说明：三条说明并排时，读者要自己
+        // 挑出「我选的那条」再读，等于把选择成本又加了一遍。
+        battActionDetailLabel = hint("")
+        var views: [NSView] = []
+        for a in BatteryAction.allCases {
+            let b = NSButton(radioButtonWithTitle: a.title, target: self,
+                             action: #selector(onBatteryActionSelected(_:)))
+            b.tag = a.rawValue
+            b.font = .systemFont(ofSize: 13)
+            b.toolTip = a.detail
+            battActionBtns.append(b)
+            views.append(b)
+        }
+        views.append(indent(battActionDetailLabel))
+        stack.addArrangedSubview(group(L("达到阈值后"), stackOf(views)))
+
+        return scrollable(stack)
+    }
+
+    // MARK: 通用
+    private func buildGeneralPage() -> NSView {
+        let stack = column()
+
+        hkEnableBtn = checkbox(L("启用全局热键"), #selector(onHotkeyEnabledToggled(_:)))
+        hkRecorder = HotkeyRecorder(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
         hkRecorder.bezelStyle = .rounded
         hkRecorder.setButtonType(.momentaryPushIn)
         hkRecorder.font = .systemFont(ofSize: 13)
+        hkRecorder.toolTip = L("按下新组合键即可；⌫ 清除，Esc 取消。必须含 ⌘ / ⌃ / ⌥ / ⇧ 至少一个。")
         hkRecorder.onCapture = { [weak self] mods, code in
             guard let self else { return }
             self.cfg.modFlags = mods
@@ -1980,107 +2071,68 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             self.cfg.keyCode = 11
             self.commit()
         }
-
         hkStatusLabel = wrapLabel("")
-        let checkBtn = NSButton(title: L("运行自检"), target: self, action: #selector(onCheck(_:)))
-        let dfltBtn = NSButton(title: L("恢复默认"), target: self, action: #selector(onHotkeyReset(_:)))
-        let hkBtnRow = NSStackView(); hkBtnRow.orientation = .horizontal; hkBtnRow.spacing = 10
-        hkBtnRow.addArrangedSubview(dfltBtn)
-        hkBtnRow.addArrangedSubview(checkBtn)
 
-        stack.addArrangedSubview(group(L("恢复热键"), stackOf([
+        let dfltBtn = NSButton(title: L("恢复默认"), target: self, action: #selector(onHotkeyReset(_:)))
+        let checkBtn = NSButton(title: L("运行自检"), target: self, action: #selector(onCheck(_:)))
+        for b in [dfltBtn, checkBtn] { b.controlSize = .small }
+
+        stack.addArrangedSubview(group(L("快捷键"), stackOf([
             hkEnableBtn,
-            wrapLabel(L("关闭后只能用菜单栏点击操作。无需「辅助功能」授权，重装 App 也不会失效。")),
             formRow(L("快捷键"), hkRecorder),
-            wrapLabel(L("按下新组合键即可；⌫ 清除，Esc 取消。必须含 ⌘ / ⌃ / ⌥ / ⇧ 至少一个。")),
-            hkBtnRow,
-            hkStatusLabel
+            hkStatusLabel,
+            row([dfltBtn, checkBtn])
         ])))
 
-        // —— 兜底超时
-        timeoutPop = NSPopUpButton(frame: .zero, pullsDown: false)
-        timeoutPop.addItems(withTitles: timeoutChoices.map { $0.0 })
-        timeoutPop.target = self; timeoutPop.action = #selector(onTimeoutChanged(_:))
+        // 黑屏兜底与恢复亮度是同一件事的两半（什么时候恢复、恢复到多亮），
+        // 原来分在「热键」「通用」两页，用户要在两处之间来回确认。
+        timeoutPop = popup(timeoutChoices, #selector(onTimeoutChanged(_:)))
+        timeoutPop.toolTip = L("设为「不启用」则一直保持黑屏，直到手动恢复或退出。")
+        restorePop = NSPopUpButton(frame: .zero, pullsDown: false)
+        restorePop.addItems(withTitles: [L("恢复到关屏前的亮度"), L("固定为")])
+        restorePop.target = self; restorePop.action = #selector(onRestoreModeChanged(_:))
+        restoreSlider = NSSlider(value: 50, minValue: 5, maxValue: 100, target: self,
+                                 action: #selector(onSliderChanged(_:)))
+        restoreSlider.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        restoreValueLabel = NSTextField(labelWithString: "50%")
+        restoreValueLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        restoreValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+
         stack.addArrangedSubview(group(L("自动恢复兜底"), stackOf([
             formRow(L("黑屏后"), timeoutPop),
-            wrapLabel(L("设为「不启用」则一直保持黑屏，直到手动恢复或退出。"))
+            formRow(L("恢复亮度"), restorePop),
+            indentBy(row([restoreSlider, restoreValueLabel]), labelWidth + 12),
+            hint(L("设为「不启用」则一直保持黑屏，直到手动恢复或退出。"))
         ])))
 
-        return scrollable(stack)
-    }
-
-    // MARK: 电池
-    private func buildBatteryTab() -> NSView {
-        let stack = column()
-
-        battSlider = NSSlider(value: 20, minValue: 0, maxValue: 100, target: self, action: #selector(onBatterySliderChanged(_:)))
-        battSlider.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        battValueLabel = NSTextField(labelWithString: "20%")
-        battValueLabel.widthAnchor.constraint(equalToConstant: 52).isActive = true
-        battValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        battValueLabel.alignment = .right
-        let sliderRow = NSStackView(); sliderRow.orientation = .horizontal; sliderRow.spacing = 10
-        sliderRow.addArrangedSubview(battSlider)
-        sliderRow.addArrangedSubview(battValueLabel)
-
-        stack.addArrangedSubview(group(L("电量保护"), stackOf([
-            wrapLabel(L("用电池放电时，降到这个数值就触发下面的动作；拖到 0 不限制。接电源时不干预。")),
-            formRow(L("阈值"), sliderRow)
-        ])))
-
-        var actionViews: [NSView] = []
-        for a in BatteryAction.allCases {
-            let b = NSButton(radioButtonWithTitle: a.title, target: self, action: #selector(onBatteryActionSelected(_:)))
-            b.tag = a.rawValue
-            actionViews.append(b)
-            actionViews.append(indent(wrapLabel(a.detail)))
-            battActionBtns.append(b)
-        }
-        stack.addArrangedSubview(group(L("达到阈值后"), stackOf(actionViews)))
-
-        return scrollable(stack)
-    }
-
-    // MARK: 其他
-    private func buildMiscTab() -> NSView {
-        let stack = column()
-
-        loginBtn = NSButton(checkboxWithTitle: L("登录时自动启动（菜单栏常驻）"), target: self, action: #selector(onLoginToggled(_:)))
-        autoUpdateBtn = NSButton(checkboxWithTitle: L("自动检查更新"), target: self, action: #selector(onAutoUpdateToggled(_:)))
+        loginBtn = checkbox(L("登录时自动启动（菜单栏常驻）"), #selector(onLoginToggled(_:)))
+        autoUpdateBtn = checkbox(L("自动检查更新"), #selector(onAutoUpdateToggled(_:)))
         stack.addArrangedSubview(group(L("启动"), stackOf([
             loginBtn,
             autoUpdateBtn,
-            wrapLabel(
-                L("每 24 小时查一次版本号；发现新版只在菜单栏打标，不弹窗、不上传任何本机信息。"))
-        ])))
-
-        stack.addArrangedSubview(group(L("安全提醒"), stackOf([
-            wrapLabel(
-                L("关屏只是把背光调到 0，画面仍在渲染：远程桌面因此可用，也让能碰到键鼠的人能盲操作。")
-                + L("离开前请锁屏（⌃⌘Q）。"))
+            hint(L("每 24 小时查一次版本号；发现新版只在菜单栏打标，不弹窗、不上传任何本机信息。"))
         ])))
 
         let ver = NSTextField(labelWithString: "LidKeep v\(LK_VERSION)  (\(LK_COMMIT))")
         ver.font = .systemFont(ofSize: 11)
         ver.textColor = .tertiaryLabelColor
         let ghBtn = NSButton(title: L("在 GitHub 上查看"), target: self, action: #selector(onOpenGitHub(_:)))
-        stack.addArrangedSubview(group(L("关于"), stackOf([ver, ghBtn])))
+        ghBtn.controlSize = .small
+        stack.addArrangedSubview(group(L("关于"), stackOf([
+            row([ver, ghBtn]),
+            hint(L("关屏只是把背光调到 0，画面仍在渲染：远程桌面因此可用，也让能碰到键鼠的人能盲操作。")
+                 + L("离开前请锁屏（⌃⌘Q）。"))
+        ])))
 
         return scrollable(stack)
     }
 
     // MARK: 构建辅助
-    private func tabItem(_ label: String, _ view: NSView) -> NSTabViewItem {
-        let it = NSTabViewItem(identifier: label as NSString)
-        it.label = label
-        it.view = view
-        return it
-    }
     private func column() -> NSStackView {
         let s = NSStackView()
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 16
+        s.spacing = 18
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }
@@ -2088,10 +2140,30 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         let s = NSStackView()
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 8
+        s.spacing = 10
         s.translatesAutoresizingMaskIntoConstraints = false
         for v in views { s.addArrangedSubview(v) }
         return s
+    }
+    private func row(_ views: [NSView], spacing: CGFloat = 10) -> NSStackView {
+        let s = NSStackView(views: views)
+        s.orientation = .horizontal
+        s.alignment = .centerY
+        s.spacing = spacing
+        s.translatesAutoresizingMaskIntoConstraints = false
+        return s
+    }
+    private func checkbox(_ title: String, _ action: Selector) -> NSButton {
+        let b = NSButton(checkboxWithTitle: title, target: self, action: action)
+        b.font = .systemFont(ofSize: 13)
+        return b
+    }
+    private func popup(_ items: [(String, Double)], _ action: Selector) -> NSPopUpButton {
+        let p = NSPopUpButton(frame: .zero, pullsDown: false)
+        p.addItems(withTitles: items.map { $0.0 })
+        p.target = self
+        p.action = action
+        return p
     }
     /// 分组：小节标题放在盒外（13pt 半粗、主色），内容装进圆角填充卡片。
     /// 这是 macOS 系统设置（Ventura 起）的分组观感——默认 NSBox 把标题以 11pt 灰字
@@ -2102,13 +2174,24 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         header.textColor = .labelColor
         header.translatesAutoresizingMaskIntoConstraints = false
 
+        let box = card(content)
+        let s = NSStackView(views: [header, box])
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = 6
+        s.translatesAutoresizingMaskIntoConstraints = false
+        box.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
+        return s
+    }
+    /// 圆角卡片。填色比窗口背景深一档：够看出边界，又不至于像一块「警告区」。
+    private func card(_ content: NSStackView) -> NSBox {
         let box = NSBox()
         box.boxType = .custom
         box.titlePosition = .noTitle
-        box.fillColor = NSColor.systemGray.withAlphaComponent(0.18)  // 深/浅主题下都比背景深一档，但不抢内容
+        box.fillColor = NSColor.systemGray.withAlphaComponent(0.14)
         box.borderWidth = 0
         box.cornerRadius = 10
-        box.contentViewMargins = NSSize(width: 14, height: 12)
+        box.contentViewMargins = NSSize(width: 14, height: 13)
         box.translatesAutoresizingMaskIntoConstraints = false
         box.contentView!.addSubview(content)
         NSLayoutConstraint.activate([
@@ -2117,14 +2200,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             content.topAnchor.constraint(equalTo: box.contentView!.topAnchor),
             content.bottomAnchor.constraint(equalTo: box.contentView!.bottomAnchor)
         ])
-
-        let s = NSStackView(views: [header, box])
-        s.orientation = .vertical
-        s.alignment = .leading
-        s.spacing = 6
-        s.translatesAutoresizingMaskIntoConstraints = false
-        box.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
-        return s
+        return box
     }
     /// 可滚动容器。内容比可视区高时出现滚动条，比可视区矮时钉在顶部（靠 FlippedView）。
     private func scrollable(_ stack: NSStackView) -> NSScrollView {
@@ -2139,9 +2215,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         holder.addSubview(stack)
         sv.documentView = holder
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -18),
-            stack.topAnchor.constraint(equalTo: holder.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: holder.topAnchor, constant: 4),
             stack.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -16),
             // 文档视图宽度跟随可视区：分组盒才能撑满整列
             holder.widthAnchor.constraint(equalTo: sv.contentView.widthAnchor)
@@ -2152,23 +2228,29 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         }
         return sv
     }
-    /// 换行标签。只设 preferredMaxLayoutWidth，不锁死宽度，
-    /// 让它在分组盒里自然撑开（锁死宽度时窗口缩放会露馅）。
+    /// 说明文字：11pt 三级灰。比正文轻一档，读得到但不会跟控件抢注意力。
     private func wrapLabel(_ text: String) -> NSTextField {
         let l = NSTextField(wrappingLabelWithString: text)
         l.font = .systemFont(ofSize: 11)
         l.textColor = .secondaryLabelColor
         // 宽度必须显式钉死：只给 preferredMaxLayoutWidth 时，NSBox 里的高度
         // 按这个宽度算、实际宽度却由盒子决定，两者不一致就会把最后一行裁掉。
-        l.preferredMaxLayoutWidth = 440
-        l.widthAnchor.constraint(equalToConstant: 440).isActive = true
+        l.preferredMaxLayoutWidth = contentWidth
+        l.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        return l
+    }
+    private func hint(_ text: String) -> NSTextField {
+        let l = wrapLabel(text)
+        l.textColor = .tertiaryLabelColor
         return l
     }
     /// 把说明文字缩进到与选项标题对齐（选项文字本身是从圆圈之后开始的）
-    private func indent(_ view: NSView) -> NSStackView {
+    private func indent(_ view: NSView) -> NSStackView { indentBy(view, 20) }
+    private func indentBy(_ view: NSView, _ width: CGFloat) -> NSStackView {
         let s = NSStackView(); s.orientation = .horizontal; s.spacing = 0
+        s.translatesAutoresizingMaskIntoConstraints = false
         let pad = NSView()
-        pad.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        pad.widthAnchor.constraint(equalToConstant: width).isActive = true
         s.addArrangedSubview(pad); s.addArrangedSubview(view)
         return s
     }
@@ -2176,14 +2258,36 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private func formRow(_ label: String, _ view: NSView) -> NSStackView {
         let s = NSStackView(); s.orientation = .horizontal; s.spacing = 12
         s.alignment = .firstBaseline
+        s.translatesAutoresizingMaskIntoConstraints = false
         let l = NSTextField(labelWithString: label)
         l.font = .systemFont(ofSize: 12)
-        l.textColor = .labelColor
-        l.widthAnchor.constraint(equalToConstant: 66).isActive = true
+        l.textColor = .secondaryLabelColor
+        l.widthAnchor.constraint(equalToConstant: labelWidth).isActive = true
         l.alignment = .right
         s.addArrangedSubview(l)
         s.addArrangedSubview(view)
         return s
+    }
+    /// 一套电源方案的三行 UI。三项互不排斥，可任意组合：
+    /// 前两项一个管系统睡眠、一个管显示器睡眠，合盖行为独立于两者。
+    /// 三项的解释进 toolTip：三行控件配三行小字时，读者会先读小字再看控件。
+    private func planRows(keep: inout NSButton!, disp: inout NSButton!,
+                          lid: inout NSPopUpButton!, ac: Bool) -> NSStackView {
+        let tag = ac ? 0 : 1
+        keep = checkbox(L("息屏后保持唤醒"), #selector(onPlanToggled(_:)))
+        keep.tag = tag
+        keep.toolTip = L("屏幕照常熄灭，但系统不睡 —— 息屏期间远程桌面仍能连上")
+        disp = checkbox(L("保持屏幕常亮"), #selector(onPlanToggled(_:)))
+        disp.tag = tag
+        disp.toolTip = L("显示器不熄、系统也不睡；屏幕一直亮着，较耗电")
+        lid = NSPopUpButton(frame: .zero, pullsDown: false)
+        lid.addItems(withTitles: LidAction.allCases.map { $0.title })
+        lid.target = self; lid.action = #selector(onPlanLidChanged(_:))
+        lid.tag = tag
+        lid.toolTip = ac
+            ? L("接着电源时合盖常开，选「保持唤醒」即可。")
+            : L("用电池时建议保持「睡眠」，免得合上就在包里一直耗电。")
+        return stackOf([keep, disp, formRow(L("合盖时"), lid)])
     }
 
     /// 命令输入框。用等宽字体：命令里常见路径与参数，比例字体下容易看错字符。
@@ -2195,7 +2299,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         f.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         f.target = self
         f.action = action
-        f.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        f.widthAnchor.constraint(equalToConstant: 390).isActive = true
         return f
     }
 
@@ -2222,6 +2326,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         battValueLabel?.stringValue = floor == 0 ? L("不限制") : "\(floor)%"
         let action = BatteryAction(rawValue: cfg.batteryAction) ?? .restoreOnly
         for b in battActionBtns { b.state = (b.tag == action.rawValue) ? .on : .off }
+        // 只显示选中项的说明：三条并排时读者要先挑出自己那条再读，等于把选择成本加了一遍
+        battActionDetailLabel?.stringValue = action.detail
+        battActionDetailLabel?.invalidateIntrinsicContentSize()
 
         let fixed = cfg.restoreFixed
         restorePop?.selectItem(at: fixed == nil ? 0 : 1)
@@ -2241,11 +2348,12 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         battLidPop?.selectItem(at: LidAction.allCases.firstIndex(of: cfg.planBattery.lid) ?? 0)
         let onBat = onBatteryNow()
         let curPlan = onBat ? cfg.planBattery : cfg.planAC
-        var sum = L("当前：") + powerSourceTitle(battery: onBat) + L(" —— ") + curPlan.summary
+        statusTitleLabel?.stringValue = L("当前：") + powerSourceTitle(battery: onBat)
+            + L(" —— ") + curPlan.summary
         // 与菜单同一口径：只列**未生效**的那几项，每项后面跟上原因。
         // 旧写法是三个「未生效」并列，一个原因都不给：用户看完仍然不知道是自己没装
         // 提权助手、还是电量被拦下、还是正在重试 —— 标注了却仍然要猜，等于没标。
-        // 只列异常项，正常时这一行原样不动，长度也压得住。
+        // 只列异常项；正常时这一行整个隐藏，状态条只剩一行主句。
         var inactive: [String] = []
         if curPlan.lid == .nothing && !ctl.lidOn {
             inactive.append(L("合盖不睡")
@@ -2257,11 +2365,16 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         if curPlan.displayOn && !ctl.keepDisplayOnActive {
             inactive.append(L("屏幕常亮") + inactiveMarker(ctl.assertionBlockReason()))
         }
-        if !inactive.isEmpty { sum += L(" —— ") + inactive.joined(separator: L("；")) }
-        planSummaryLabel?.stringValue = sum
+        statusDetailLabel?.stringValue = inactive.joined(separator: L("；"))
+        statusDetailLabel?.isHidden = inactive.isEmpty
         // 文案在 1 行与 2 行之间变化（英文长句会折行），必须让 label 重算固有高度，
         // 否则折行后仍按一行的高度排版，最后一行被裁掉
-        planSummaryLabel?.invalidateIntrinsicContentSize()
+        statusTitleLabel?.invalidateIntrinsicContentSize()
+        statusDetailLabel?.invalidateIntrinsicContentSize()
+        // 圆点颜色是这一屏唯一的「整体判断」：绿=全部生效，橙=有项目没生效。
+        // 用颜色而不是再加一行「全部生效」——后者在 99% 的时间里都是噪声。
+        statusDot?.layer?.backgroundColor = (inactive.isEmpty ? NSColor.systemGreen
+                                                              : NSColor.systemOrange).cgColor
         lidBlackoutBtn?.state = cfg.lidBlackout ? .on : .off
         // 熄屏由合盖守护执行，守护没开时这一项无从生效——禁用，避免「勾了却没反应」
         lidBlackoutBtn?.isEnabled = ctl.lidOn
@@ -2281,30 +2394,6 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             helperLabel.stringValue = L("提权助手：未安装（防睡眠仅接电源时有效，电池与合盖仍会睡眠；安装需输入登录密码）")
         }
         helperLabel.needsLayout = true
-    }
-
-    /// 一套电源方案的三行 UI。三项互不排斥，可任意组合：
-    /// 前两项一个管系统睡眠、一个管显示器睡眠，合盖行为独立于两者。
-    private func planRows(keep: inout NSButton!, disp: inout NSButton!,
-                          lid: inout NSPopUpButton!, ac: Bool) -> NSStackView {
-        let tag = ac ? 0 : 1
-        keep = NSButton(checkboxWithTitle: L("息屏后保持唤醒"), target: self, action: #selector(onPlanToggled(_:)))
-        keep.tag = tag; keep.font = .systemFont(ofSize: 13)
-        disp = NSButton(checkboxWithTitle: L("保持屏幕常亮"), target: self, action: #selector(onPlanToggled(_:)))
-        disp.tag = tag; disp.font = .systemFont(ofSize: 13)
-        lid = NSPopUpButton(frame: .zero, pullsDown: false)
-        lid.addItems(withTitles: LidAction.allCases.map { $0.title })
-        lid.target = self; lid.action = #selector(onPlanLidChanged(_:))
-        lid.tag = tag
-        return stackOf([
-            keep,
-            indent(wrapLabel(L("屏幕照常熄灭，但系统不睡 —— 息屏期间远程桌面仍能连上"))),
-            disp,
-            indent(wrapLabel(L("显示器不熄、系统也不睡；屏幕一直亮着，较耗电"))),
-            formRow(L("合盖时"), lid),
-            indent(wrapLabel(ac ? L("接着电源时合盖常开，选「保持唤醒」即可。")
-                             : L("用电池时建议保持「睡眠」，免得合上就在包里一直耗电。")))
-        ])
     }
 
     /// 复选项改动：tag 0 = 接通电源，1 = 使用电池
