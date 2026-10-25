@@ -301,7 +301,6 @@ let L10nEN: [String: String] = [
     "常驻服务已启动 pid=": "Resident service started pid=",
     "常驻服务运行中 pid=": "Resident service running pid=",
     "开": "On",
-    "开启（系统不会睡眠）": "On (the system will not sleep)",
     "开启（系统当前不会睡眠）": "On (the system will not sleep right now)",
     "开盖": "lid open",
     "开（黑屏期间阻止系统睡眠，恢复显示时自动复位）": "On (prevents system sleep while blanked, resets automatically when the display is restored)",
@@ -586,4 +585,8 @@ let L10nEN: [String: String] = [
     "  合盖执行: ": "  On lid close: ",
     "  开盖执行: ": "  On lid open: ",
     "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Error: the config file exists but cannot be parsed, so the write was refused to avoid overwriting your settings. Repair or delete that file and try again.",
+    "未知（pmset 未给出可判定的状态）": "Unknown (pmset gave no decidable state)",
+    "nosleep: 无法读取 disablesleep 状态，复位结果未知（请用 `lidkeep doctor` 复核）": "nosleep: could not read the disablesleep state, so whether it was reset is unknown (re-check with `lidkeep doctor`)",
+    "nosleep: 系统级开关曾被外部改回，已重新开启": "nosleep: the system sleep switch was turned back off by something else; turned it on again",
+    "nosleep: 系统级开关被外部改回且无法恢复，电池与合盖防睡眠已失效": "nosleep: the system sleep switch was turned back off by something else and cannot be restored; anti-sleep on battery and lid close is no longer in effect",
 ]

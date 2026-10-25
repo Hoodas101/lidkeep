@@ -66,12 +66,16 @@ func blog(_ s: String) { appendLogLine(s) }
 
 // MARK: - 配置（结构与版本号见 Sources/Shared/Config.swift，两端同一份）
 
-// MARK: - 电源方案：真值是两套 PowerPlan，三布尔只是「当前生效值」的投影
+// MARK: - 电源方案：真值是两套 PowerPlan，布尔只是「当前生效值」的投影
 //
 // 接电与用电池是两种场景，各自保存一套方案（planAC / planBattery），
-// 由当前电源来源决定哪一套生效。底层仍保留 autoNosleep / keepDisplayOn / lidAwake
-// 三个布尔——它们表示「此刻实际生效什么」，每次由方案推导（syncPlanToActive），
-// 不做单独持久化，因此不存在两份真值漂移；CLI 侧也仍照旧读这三个布尔。
+// 由当前电源来源决定哪一套生效。底层仍保留 autoNosleep / keepDisplayOn 两个布尔
+// ——它们表示「此刻实际生效什么」，每次由方案推导（syncPlanToActive），
+// 不做单独持久化，因此不存在两份真值漂移；CLI 侧也仍照旧读这两个布尔。
+//
+// 合盖模式标志（lidAwake）不在其中：它是**机器状态**（守护是否该按方案跑）而不是
+// 用户设置，住在 runtime.json。投影因此把它作为返回值带出来，由调用方单独写 ——
+// 混进 `Config` 就意味着「改一个状态字段要重写全部设置」，那是 2026-10-13 事故的通道。
 
 /// 当前是否由电池供电（测试钩子 LK_SIMULATE_BATTERY 见 batteryStatus）
 ///
@@ -109,11 +113,15 @@ func planStatusTitle(_ plan: PowerPlan, battery: Bool) -> String {
     return L("状态：") + (battery ? L("电池") : L("电源")) + sep + plan.summary
 }
 
-/// 把方案投影到三布尔（纯计算，不落盘、不产生副作用）
-func projected(_ c: inout Config, from p: PowerPlan) {
+/// 把方案投影到生效值（纯计算，不落盘、不产生副作用）。
+///
+/// 返回值 = 投影后的「合盖模式」标志。它住在 runtime.json，不在 `Config` 里，
+/// 所以不能像另两个布尔那样原地写回 —— 由调用方决定何时 `updateRuntime`。
+@discardableResult
+func projected(_ c: inout Config, from p: PowerPlan) -> Bool {
     c.autoNosleep   = p.keepAwake
     c.keepDisplayOn = p.displayOn
-    c.lidAwake      = (p.lid == .nothing)
+    return p.lid == .nothing
 }
 
 /// 启动时按当前电源来源对齐生效值。
@@ -122,13 +130,19 @@ func projected(_ c: inout Config, from p: PowerPlan) {
 @discardableResult
 func syncPlanToActive() -> Config {
     var c = loadConfig()
+    let rt = loadRuntime()
     let p = activePlan(c)
-    let before = (c.autoNosleep, c.keepDisplayOn, c.lidAwake)
-    projected(&c, from: p)
-    if before != (c.autoNosleep, c.keepDisplayOn, c.lidAwake) {
+    let before = (c.autoNosleep, c.keepDisplayOn, rt.lidAwake)
+    let lidAfter = projected(&c, from: p)
+    if before != (c.autoNosleep, c.keepDisplayOn, lidAfter) {
         blog("bar: 按「\(powerSourceTitle(battery: onBatteryNow()))」方案对齐生效值"
              + "（息屏保持唤醒=\(p.keepAwake) 屏幕常亮=\(p.displayOn) 合盖=\(p.lid.rawValue)）")
-        ScreenController.shared.writeConfig(c)
+        // 两份文件各写各的：没变的那份不碰。整份覆盖写是这两份文件的既定代价，
+        // 少写一次就少一个「另一端正好读到中间态」的窗口。
+        if before.2 != lidAfter { updateRuntime { $0.lidAwake = lidAfter } }
+        if before.0 != c.autoNosleep || before.1 != c.keepDisplayOn {
+            ScreenController.shared.writeConfig(c)
+        }
     }
     return c
 }
@@ -144,10 +158,14 @@ func commitPlans(_ plans: (ac: PowerPlan, battery: PowerPlan)) -> Bool {
     c.planAC = plans.ac
     c.planBattery = plans.battery
     let p = activePlan(c)
-    projected(&c, from: p)
-    let wasOurs = ctl.cfg.lidAwake      // 必须在 ctl.cfg = c 之前取：投影会把标志改成 false
+    let lidAfter = projected(&c, from: p)
+    let wasOurs = ctl.rt.lidAwake      // 必须在状态被投影覆盖之前取：投影后的值恒等于方案意图
     ctl.writeConfig(c)
     ctl.cfg = c                  // 先落盘并让归属判断看到新方案，再动合盖守护
+    // 状态在设置落盘之后单独写：设置被拒（盘上那份读不出来）时不该让状态先行，
+    // 否则盘上会留下「状态说合盖不睡、方案却写着 sleep」的分歧。
+    if wasOurs != lidAfter { updateRuntime { $0.lidAwake = lidAfter } }
+    ctl.rt = loadRuntime()
     ctl.syncKeepDisplayOn()
     ctl.syncKeepAwake()
     let lidOK = ctl.reconcileLidDaemon(want: p.lid == .nothing, why: "切换电源方案",
@@ -171,11 +189,13 @@ func switchPlanIfPowerSourceChanged() -> Bool {
     blog("bar: 电源来源切换为\(isBattery ? "电池" : "电源适配器")，按对应方案重新生效")
     var c = loadConfig()
     let p = activePlan(c)
-    projected(&c, from: p)
+    let lidAfter = projected(&c, from: p)
     let ctl = ScreenController.shared
-    let wasOurs = ctl.cfg.lidAwake      // 取值须在 ctl.cfg 被覆盖之前，见 reconcileLidDaemon 注释
+    let wasOurs = ctl.rt.lidAwake      // 取值须在状态被覆盖之前，见 reconcileLidDaemon 注释
     ctl.writeConfig(c)
     ctl.cfg = c
+    if wasOurs != lidAfter { updateRuntime { $0.lidAwake = lidAfter } }
+    ctl.rt = loadRuntime()
     ctl.syncKeepDisplayOn()
     ctl.syncKeepAwake()
     // 失败不回滚方案：拔电源后电量低于下限属临时状态，退回「睡眠」会丢掉用户设置。
@@ -302,6 +322,9 @@ final class ScreenController {
     static let shared = ScreenController()
 
     var cfg = loadConfig()
+    /// 机器状态（合盖模式标志、上次检查更新时间）。与 `cfg` 分开存 —— 它是机器状态
+    /// 而非用户设置，写在 runtime.json（理由见 Sources/Shared/RuntimeState.swift）。
+    var rt = loadRuntime()
     var blacked = false
     var saved: Float = 0.5
     var caff: Process?
@@ -323,6 +346,8 @@ final class ScreenController {
     var cmdTimer: Timer?
     var signalSources: [DispatchSourceSignal] = []
     var configMtime: Date? = nil
+    /// `runtime.json` 的 mtime 基准。见 reloadRuntimeIfChanged。
+    var runtimeMtime: Date? = nil
     /// 把自己刚写完的 config.json 记为「已知」。
     ///
     /// reloadConfigIfChanged 只认 mtime 变化，没法区分「CLI / 用户改的」与「自己刚写的」。
@@ -350,6 +375,16 @@ final class ScreenController {
     func patchConfig(_ mutate: (inout Config) -> Void) {
         updateConfig(mutate)
         markConfigOurs()
+    }
+
+    /// 同时重读设置与状态。
+    ///
+    /// 拆成两份文件之后，「重读配置」不再顺带刷新 `rt`：只读一半会让界面按上一轮的
+    /// 合盖标志显示（用户刚用 CLI 关掉合盖模式，菜单里还写着「开」）。
+    /// 所有原本写 `cfg = loadConfig()` 的地方都该走这里。
+    func reloadState() {
+        cfg = loadConfig()
+        rt = loadRuntime()
     }
     var selfTesting = false
     var onStateChange: (() -> Void)?
@@ -390,7 +425,7 @@ final class ScreenController {
                 systemOn: p.count > 2 ? p[2] == "1" : false)
     }
 
-    var lidOn: Bool { cfg.lidAwake && lidDaemonPid() != nil }
+    var lidOn: Bool { rt.lidAwake && lidDaemonPid() != nil }
 
     /// 开启 / 停止合盖守护，并把标志写回配置。
     ///
@@ -464,9 +499,11 @@ final class ScreenController {
                 try? q.run(); q.waitUntilExit()
                 return .helperDead
             }
-            // 到这里进程动作已结束，才重读并只改自己这一个字段
-            if persist { patchConfig { $0.lidAwake = true } }
-            cfg = loadConfig()
+            // 到这里进程动作已结束，才重读并只改自己这一个字段。
+            // 合盖标志是状态，走 runtime.json：`patchConfig` 会整份重写设置，
+            // 而这里只想改一个布尔。
+            if persist { updateRuntime { $0.lidAwake = true } }
+            reloadState()
             blog("bar: 合盖不睡眠已开启 pid=\(lidDaemonPid() ?? 0)")
         } else {
             let p = Process()
@@ -482,8 +519,8 @@ final class ScreenController {
             p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
             p.standardInput = FileHandle.nullDevice
             do { try p.run(); p.waitUntilExit() } catch { blog("bar: 停止合盖守护失败 \(error)") }
-            if persist { patchConfig { $0.lidAwake = false } }
-            cfg = loadConfig()
+            if persist { updateRuntime { $0.lidAwake = false } }
+            reloadState()
             blog("bar: 合盖不睡眠已关闭")
         }
         onStateChange?()
@@ -517,13 +554,13 @@ final class ScreenController {
 
     /// 让「合盖守护」与当前方案对齐，并区分守护的归属。
     ///
-    /// 判断守护在不在，看的是 pid 文件**而不是** `cfg.lidAwake`：后者只是配置里的标志，
-    /// 与守护真实状态随时可能分叉（守护被外部杀掉、CLI 单独改了配置）。
+    /// 判断守护在不在，看的是 pid 文件**而不是** `rt.lidAwake`：后者只是状态文件里的标志，
+    /// 与守护真实状态随时可能分叉（守护被外部杀掉、CLI 单独改了状态）。
     /// 用标志做开关条件会漏掉「该关却没关」——守护还在跑，却因标志已是 false 而跳过关闭动作。
     ///
     /// 归属判定：调用方通过 `wasOurs` 传入「变更**之前**守护是否属于本工具」。
-    /// 这个值必须在投影/落盘之前取——投影会把 `cfg.lidAwake` 一起改掉，
-    /// 之后再读就永远是 false，于是「按方案该关的守护」一个也关不掉（实测踩过）。
+    /// 这个值必须在投影/落盘之前取——投影后的标志恒等于方案意图，
+    /// 之后再读就永远是「按方案该关」的值，于是「按方案该关的守护」一个也关不掉（实测踩过）。
     /// 用户手动 `lidkeep nosleep on --system` 起的守护，其 wasOurs 为 false，不该被方案切换误杀。
     ///
     /// `force = true` 用于用户主动操作：绕过拉起失败的退避窗口。
@@ -704,7 +741,7 @@ final class ScreenController {
         caff?.terminate(); caff = nil
         stopKeepAwakeAssertion()
 
-        if helperInstalled(), let r = helperExec("on"), r == "on", systemSleepDisabled() {
+        if helperInstalled(), let r = helperExec("on"), r == "on", systemSleepDisabled() == true {
             nosleepSystemOn = true
             blog("bar: 防睡眠开启（系统级，覆盖电池与合盖）")
         } else {
@@ -936,11 +973,11 @@ final class ScreenController {
         blog("bar: \(reason) —— 撤销全部防睡眠，回到系统原本的电池行为")
         if blacked { restore() }
         stopNosleep(reason)
-        if cfg.lidAwake { _ = setLidAwake(false) }
+        if rt.lidAwake { _ = setLidAwake(false) }
         // 方案也要一起归位为「合盖睡眠」：只停守护的话，周期巡检会在 15 秒后
         // 按方案把守护重新拉起来，「电量触底彻底放手」等于没做，机器照样在包里耗到关机
         rollbackPlanToSystemDefaults(reason: reason)
-        cfg = loadConfig()          // setLidAwake / rollback 都写过配置，重读以免覆盖它们的结果
+        reloadState()               // setLidAwake / rollback 都写过盘，重读以免覆盖它们的结果
         syncKeepDisplayOn()
         syncKeepAwake()             // 方案里已清掉 keepAwake，这里会真正卸下断言
         onStateChange?()
@@ -1072,10 +1109,10 @@ final class ScreenController {
         stopKeepDisplayOn()
         // 合盖守护是独立进程，必须显式停掉才会真正放开 disablesleep；
         // persist: false 保证方案不被抹掉。
-        // 条件用 cfg.lidAwake 而非「守护在不在」，与 releaseForBattery 同一套归属语义：
+        // 条件用 rt.lidAwake 而非「守护在不在」，与 releaseForBattery 同一套归属语义：
         // 用户手动 `lidkeep nosleep on --system` 起的守护不归方案管，不该被热保护误杀。
-        if cfg.lidAwake { _ = setLidAwake(false, persist: false) }
-        cfg = loadConfig()
+        if rt.lidAwake { _ = setLidAwake(false, persist: false) }
+        reloadState()
         syncKeepAwake()          // thermalBlocksStart() 会挡住重新装回
         syncKeepDisplayOn()
         onStateChange?()
@@ -1224,11 +1261,12 @@ final class ScreenController {
         // 先按当前电源来源把方案投影到生效值：上次退出时接着电源、这次开机用电池，
         // 三布尔还停在上一次的方案上，不投影就会「配置写着一套、机器按另一套跑」
         cfg = syncPlanToActive()
+        rt = loadRuntime()          // syncPlanToActive 可能刚把合盖标志投影落盘
         lastPowerSourceWasBattery = onBatteryNow()
 
         // 合盖模式是持久标志：App 重启 / 电脑重启后自动恢复守护；
         // 助手缺失（如被手动卸载）则停用标志并明确告知，不留「以为开着其实没开」的状态
-        if cfg.lidAwake {
+        if rt.lidAwake {
             if let info = nosleepInfoStatus(), lidDaemonPid() != nil, info.level != "system" {
                 // 守护在跑却是进程级：进程级 caffeinate 挡不住合盖睡眠，
                 // 「合盖后不睡眠」此时名存实亡。常见成因是守护启动时 helper
@@ -1252,7 +1290,7 @@ final class ScreenController {
             // 而且他没有任何线索知道该去哪里改回来。
             blog("bar: 当前电源方案不要求合盖运行，停止遗留的合盖守护")
             _ = setLidAwake(false, touchPlan: false)
-            cfg = loadConfig()
+            reloadState()
             // 这里不弹通知：动作是**按用户自己的方案**做的，用户什么都没操作，
             // 结果也已经在菜单里（合盖那项显示为「睡眠」）。弹一条 40 字的解释
             // 只是把「打开软件就弹通知」这件事坐实 —— 属于最该去掉的那类打扰。
@@ -1358,7 +1396,7 @@ final class ScreenController {
     /// 走 NSRunningApplication（进程内），不依赖 ps，也不依赖 service.pid 文件是否干净。
     ///
     /// 这里只杀**同 bundle 的菜单栏 App**。合盖守护是独立的 CLI 进程（bundle id 不同），
-    /// 不在这批枚举里，也不会被误杀 —— 它要活过 App 的重启（cfg.lidAwake 的设计前提）。
+    /// 不在这批枚举里，也不会被误杀 —— 它要活过 App 的重启（rt.lidAwake 的设计前提）。
     /// 但它持有 disablesleep 期间，旧 App 被强杀就没人能复位那个开关。
     /// 所以强杀之后必须做一次状态收尾，见 reapOrphanedNosleepState()。
     private func killSiblingInstances() {
@@ -1371,7 +1409,7 @@ final class ScreenController {
             // 先记下旧实例的 caffeinate 子进程：SIGKILL 无法触发其清理逻辑
             let kids = childCaffeinatePids(of: oldPid)
             // 记下旧实例是否在持有系统级开关：被 SIGKILL 的进程不会跑 stopNosleep
-            let heldSystemSwitch = systemSleepDisabled()
+            let heldSystemSwitch = systemSleepDisabled() == true
             app.terminate()
             usleep(500_000)
             if app.isTerminated == false {
@@ -1393,7 +1431,7 @@ final class ScreenController {
     /// 这时宁可留下 disablesleep=1（用户可 `lidkeep nosleep off` 手动复位），
     /// 也不要让 App 重启顺手关掉他正在用的功能。
     private func reapOrphanedNosleepState() {
-        guard systemSleepDisabled() else { return }
+        guard systemSleepDisabled() == true else { return }
         guard lidDaemonPid() == nil else {
             // 守护在跑：开关是它的，不能动。顺手把 state 文件对齐到守护的实况，
             // 否则 doctor 会因为 state 与 pmset 不一致而报一个查不出来的故障。
@@ -1463,14 +1501,18 @@ final class ScreenController {
             // 由常驻进程按自己的电源判断重新推导——否则两端判断不一致时
             // 就会留下「配置写着一套、机器按另一套跑」的分叉状态。
             let p = activePlan(newCfg)
-            let before = (newCfg.autoNosleep, newCfg.keepDisplayOn, newCfg.lidAwake)
-            projected(&newCfg, from: p)
-            let wasOurs = cfg.lidAwake      // 取值须在 cfg 被覆盖之前，见 reconcileLidDaemon 注释
-            if before != (newCfg.autoNosleep, newCfg.keepDisplayOn, newCfg.lidAwake) {
+            let before = (newCfg.autoNosleep, newCfg.keepDisplayOn, rt.lidAwake)
+            let lidAfter = projected(&newCfg, from: p)
+            let wasOurs = rt.lidAwake      // 取值须在状态被覆盖之前，见 reconcileLidDaemon 注释
+            if before != (newCfg.autoNosleep, newCfg.keepDisplayOn, lidAfter) {
                 blog("bar: 电源方案被外部改动，按当前电源来源重新对齐生效值")
-                writeConfig(newCfg)
+                if before.2 != lidAfter { updateRuntime { $0.lidAwake = lidAfter } }
+                if before.0 != newCfg.autoNosleep || before.1 != newCfg.keepDisplayOn {
+                    writeConfig(newCfg)
+                }
             }
             cfg = newCfg
+            rt = loadRuntime()
             if keyChanged { installHotkey() }
             syncKeepDisplayOn()
             syncKeepAwake()
@@ -1498,9 +1540,33 @@ final class ScreenController {
         }
     }
 
+    /// `runtime.json` 被改动时刷新内存里那份状态。
+    ///
+    /// 为什么必须单独盯：`reloadConfigIfChanged` 只看 `config.json` 的 mtime，而
+    /// 「合盖模式标志被改」现在**只**写 runtime.json（`nosleep off --no-touch-plan`
+    /// 按设计不碰用户的方案）。漏掉这条，用户在终端里关掉合盖模式后菜单会一直写着
+    /// 「开」—— 而 CLI 的 `status` 已经改口说「关」，两端各说一套。
+    ///
+    /// 与 config 那条不同，这里**不需要**「自己刚写的」判据：状态改动没有级联副作用
+    /// （不会重装热键、不会重启守护），重读一次只是把同样的值再读一遍。
+    /// 日志只在值真的变了时记一行，App 自己写的那些轮次因此完全静默。
+    private func reloadRuntimeIfChanged() {
+        guard let a = try? fm.attributesOfItem(atPath: runtimeFile),
+              let m = a[.modificationDate] as? Date else { return }
+        if let old = runtimeMtime, m <= old { return }
+        let firstLook = (runtimeMtime == nil)   // 启动后第一次观察：只记基准，不当成外部改动
+        runtimeMtime = m
+        let before = rt.lidAwake
+        rt = loadRuntime()
+        guard !firstLook, before != rt.lidAwake else { return }
+        blog("bar: 合盖模式标志被外部改为\(rt.lidAwake ? "开" : "关")")
+        onStateChange?()
+    }
+
     private func pumpCommand() {
         if gotTerminate { shutdown(); return }
         reloadConfigIfChanged()
+        reloadRuntimeIfChanged()
         guard let s = try? String(contentsOfFile: commandFile, encoding: .utf8) else { return }
         try? fm.removeItem(atPath: commandFile)
         switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -3018,7 +3084,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func maybeAutoCheckUpdate() {
         let c = ctl.cfg
         guard c.autoCheckUpdate else { return }
-        guard Date().timeIntervalSince1970 - c.lastUpdateCheckAt >= autoCheckInterval else { return }
+        guard Date().timeIntervalSince1970 - loadRuntime().lastUpdateCheckAt >= autoCheckInterval else { return }
         checkUpdateSilently()
     }
 
@@ -3033,9 +3099,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             // 网络请求回来时可能已过好几秒，这期间 CLI 可能改过配置。
-            // 回写内存里那份快照会把对方的改动一起抹掉，所以只重读后改这一个时间戳。
-            ScreenController.shared.patchConfig { $0.lastUpdateCheckAt = Date().timeIntervalSince1970 }
-            self.ctl.cfg = loadConfig()
+            // 时间戳住在 runtime.json，改它不再需要整份重写用户的设置 ——
+            // 这正是 2026-10-13 那次「只想记个时间戳，把配置整份归零」的根因被拆掉的地方。
+            updateRuntime { $0.lastUpdateCheckAt = Date().timeIntervalSince1970 }
+            self.ctl.reloadState()
             guard self.isVersion(latest, newerThan: LK_VERSION) else {
                 blog("bar: 自动检查更新 已是最新（本机 v\(LK_VERSION)）")
                 return

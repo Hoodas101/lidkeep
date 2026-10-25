@@ -124,9 +124,9 @@ struct Config: Codable {
     var batteryAction: Int = 0               // 触底时做什么，见 BatteryAction；0 = 只恢复屏幕
     var hotkeyEnabled: Bool = true           // 是否注册全局热键；关掉后只能从菜单栏点击
     var autoNosleep: Bool = false            // 关屏时同时防睡眠（默认关：合盖不睡有耗电风险）
-    var lidAwake: Bool = false               // 合盖不睡眠长期模式（菜单一键开关，重启自动恢复）
     var lidBlackout: Bool = true             // 合盖时熄灭内屏。
-                                             // 与 lidAwake 分离：熄屏由合盖守护执行，
+                                             // 与「合盖保持唤醒」分离（后者是机器状态，住在
+                                             // runtime.json 的 lidAwake 里）：熄屏由合盖守护执行，
                                              // 关掉它则合盖只保持机器运转、内屏维持原亮度（熄屏异常时的退路）。
     var lang: String = "auto"                // 界面语言：auto=跟随系统 / zh / en / ja / ko / de / fr / es
     var keepDisplayOn: Bool = false          // 保持屏幕常亮：阻止显示器自动睡眠（caffeinate -d）
@@ -134,7 +134,9 @@ struct Config: Codable {
     /// 字段语义一旦变过，老配置必须能被纠正，而不是沿用写盘时的旧含义。
     var schemaVersion: Int = 0
     var autoCheckUpdate: Bool = true         // 后台自动检查更新（节流 24h，发现新版在菜单栏提示）
-    var lastUpdateCheckAt: Double = 0        // 上次自动检查的 Unix 时间戳，仅用于节流
+    // 上次检查的时间戳不在这里：它是**机器状态**，住在 runtime.json 的
+    // `lastUpdateCheckAt`。放进设置里意味着「检查一次更新」要重写全部设置 ——
+    // 2026-10-13 那次配置归零正是这条路径触发的。
     /// 接通电源时的运行方案（定义见 Sources/Shared/PowerPlan.swift）
     var planAC: PowerPlan = PowerPlan()
     /// 使用电池时的运行方案。与 planAC 完全独立，互不覆盖。
@@ -152,7 +154,7 @@ struct Config: Codable {
     /// 与 `timeout`（黑屏兜底）是两回事，两者可以同时生效。
     var lidTimeout: Double = 0
 
-    enum CodingKeys: String, CodingKey { case keyCode, modFlags, timeout, restoreFixed, batteryFloor, batteryAction, autoNosleep, lidAwake, lidBlackout, lang, keepDisplayOn, schemaVersion, autoCheckUpdate, lastUpdateCheckAt, hotkeyEnabled, planAC, planBattery, lidOnCommand, lidOffCommand, lidTimeout }
+    enum CodingKeys: String, CodingKey { case keyCode, modFlags, timeout, restoreFixed, batteryFloor, batteryAction, autoNosleep, lidBlackout, lang, keepDisplayOn, schemaVersion, autoCheckUpdate, hotkeyEnabled, planAC, planBattery, lidOnCommand, lidOffCommand, lidTimeout }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -167,13 +169,11 @@ struct Config: Codable {
         batteryAction = try c.decodeIfPresent(Int.self, forKey: .batteryAction) ?? 0
         hotkeyEnabled = try c.decodeIfPresent(Bool.self, forKey: .hotkeyEnabled) ?? true
         autoNosleep = try c.decodeIfPresent(Bool.self, forKey: .autoNosleep) ?? false
-        lidAwake = try c.decodeIfPresent(Bool.self, forKey: .lidAwake) ?? false
         lidBlackout = try c.decodeIfPresent(Bool.self, forKey: .lidBlackout) ?? true
         lang = try c.decodeIfPresent(String.self, forKey: .lang) ?? "auto"
         keepDisplayOn = try c.decodeIfPresent(Bool.self, forKey: .keepDisplayOn) ?? false
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
         autoCheckUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdate) ?? true
-        lastUpdateCheckAt = try c.decodeIfPresent(Double.self, forKey: .lastUpdateCheckAt) ?? 0
         // try? 而非 try：单个字段被写成字符串/数组时 decodeIfPresent 会抛错。
         // 若让它抛出，整个 JSONDecoder().decode 就失败，loadConfig 会退回全新 Config ——
         // 用户会丢掉热键、语言、电量下限等**全部**设置。单个字段坏掉只该丢这一个字段。
@@ -191,13 +191,18 @@ struct Config: Codable {
     /// missingAC / missingBattery = 原始 JSON 里缺哪一套方案。
     /// 为 false 表示盘上**已经**有那套方案——此时绝不能用三布尔覆盖它：
     /// 那三布尔只是「当前生效值」的投影，覆盖会把用户分设的两套压成一套。
+    ///
+    /// lidAwakeLegacy = 原始 JSON 里旧的 `lidAwake` 字段。它现在住在 runtime.json，
+    /// 但迁移必须能读到旧值：否则「开着合盖模式升级上来」的用户会在升级那一刻
+    /// 得到 lidBlackout=false（v0→v1 的推导依赖它），行为凭空变了。
     @discardableResult
-    mutating func migrate(missingAC: Bool = true, missingBattery: Bool = true) -> Bool {
+    mutating func migrate(missingAC: Bool = true, missingBattery: Bool = true,
+                          lidAwakeLegacy: Bool = false) -> Bool {
         var changed = false
         if schemaVersion < 1 {
             // v0 → v1：合盖熄屏从「隐含在 lidAwake 里」拆成独立开关。
             // 之前开着合盖模式的用户，行为必须维持不变（合盖即熄屏）。
-            if lidAwake { lidBlackout = true }
+            if lidAwakeLegacy { lidBlackout = true }
             schemaVersion = 1
             changed = true
         }
@@ -207,7 +212,7 @@ struct Config: Codable {
         // 比塞默认值更贴近「我只有一套设置」的真实意图。
         if missingAC || missingBattery {
             let legacy = PowerPlan(keepAwake: autoNosleep, displayOn: keepDisplayOn,
-                                   lid: lidAwake ? .nothing : .sleep)
+                                   lid: lidAwakeLegacy ? .nothing : .sleep)
             if missingAC && missingBattery {
                 planAC = legacy; planBattery = legacy
             } else if missingAC {
@@ -277,10 +282,22 @@ func loadConfig() -> Config {
         configOnDiskUnreadable = false
         unreadableConfigLogged = false
         lastGoodConfig = c
+        // 老版本按 0644 落盘，这里顺手收紧到 0600。放在读成功之后而不是写之前：
+        // 只读不写的进程（Bar 的 15 秒巡检）也该把它收紧，而不是等下一次写。
+        tightenConfigPermissions()
         let miss = planFieldsMissing(d)
-        if c.migrate(missingAC: miss.ac, missingBattery: miss.battery) { saveConfig(c) }   // 迁移结果落盘
-        else if planFieldsNeedRepair(d) { saveConfig(c) }                                   // 脏值落盘修复
-        else if timeoutNeedRepair(d) || lidTimeoutNeedRepair(d) { saveConfig(c) }            // 非法超时落盘修复
+        let legacyLid = legacyLidAwake(d)
+        let migrated = c.migrate(missingAC: miss.ac, missingBattery: miss.battery,
+                                 lidAwakeLegacy: legacyLid)
+        let needWrite = migrated || planFieldsNeedRepair(d)
+            || timeoutNeedRepair(d) || lidTimeoutNeedRepair(d)
+        if needWrite {
+            // 先搬状态再写设置：新版 Config 不再编码 lidAwake / lastUpdateCheckAt，
+            // 一旦先写盘，旧值就永久消失（用户的「合盖保持唤醒」会变成关）。
+            seedRuntimeFromConfig(lidAwake: legacyLid,
+                                  lastUpdateCheckAt: legacyLastUpdateCheck(d))
+            saveConfig(c)
+        }
         return c
     }
     // 兜底分支。**不能**把「读失败」与「首次运行」混为一谈：盘上有文件却读不出来时，
@@ -319,6 +336,129 @@ func lidTimeoutNeedRepair(_ d: Data) -> Bool {
     return sanitizeLidTimeout(n.doubleValue) != n.doubleValue
 }
 
+// MARK: - 旧字段（已迁往 runtime.json）
+//
+// `lidAwake` / `lastUpdateCheckAt` 现在住在 runtime.json，但**盘上可能还有旧值**：
+// 从旧版本升级上来时 config.json 里那两个键仍在。迁移必须能读到它们，而新版
+// `Config` 不再编码它们 —— 一旦先 `saveConfig` 写盘，旧值就永久消失。
+// 所以「读旧值」一律直接看原始 JSON，不能依赖已解码的 Config。
+
+func legacyLidAwake(_ d: Data) -> Bool {
+    guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return false }
+    return o["lidAwake"] as? Bool ?? false
+}
+
+func legacyLastUpdateCheck(_ d: Data) -> Double {
+    guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return 0 }
+    guard let n = o["lastUpdateCheckAt"] as? NSNumber, n.doubleValue.isFinite else { return 0 }
+    return n.doubleValue
+}
+
+/// 把旧字段搬进 runtime.json。**只在 runtime.json 还不存在时搬一次**：
+/// 它一旦存在，里面的值就是权威的，config.json 里那两个键只是上次迁移的残留。
+/// 再搬一次会把较新的状态覆盖成升级前的旧值 —— 例如用户早已关掉合盖模式，
+/// 却因为一次「补齐方案字段」的重写被旧值重新打开。
+func seedRuntimeFromConfig(lidAwake: Bool, lastUpdateCheckAt: Double) {
+    guard !fm.fileExists(atPath: runtimeFile) else { return }
+    var r = RuntimeState()
+    r.lidAwake = lidAwake
+    r.lastUpdateCheckAt = lastUpdateCheckAt
+    withConfigLock { _ = saveRuntime(r) }
+}
+
+/// 把整块数据写完，处理 `EINTR` 与短写。
+///
+/// `write(2)` 允许只写一部分（磁盘将满、信号打断）。只调用一次就认为写完，
+/// 是配置文件被截断的最常见来源 —— 而截断的 JSON 正是「读失败」的起点，
+/// 也是 `configOnDiskUnreadable` 那套守卫要处理的局面。从源头避免它。
+func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+    guard !data.isEmpty else { return true }
+    return data.withUnsafeBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        var p = base
+        var left = raw.count
+        while left > 0 {
+            let n = Darwin.write(fd, p, left)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            left -= n
+            p = p.advanced(by: n)
+        }
+        return true
+    }
+}
+
+/// 把配置文件的权限收紧到 0600。**只清位、从不加位**：0644 → 0600，0444 → 0400
+/// （owner 自己设的只读保持只读）。符号链接整个跳过 —— 它的目标可能与他人共享，
+/// 不是本程序有权改的东西。
+///
+/// 为什么需要：配置里有 `lidOnCommand` / `lidOffCommand`（用户自己的命令，可能含
+/// 服务名、路径、甚至凭据），同机其他账户没有理由读到它。老版本按 0644 落盘，
+/// 所以这道收紧必须在**每次读取时**做，而不是只在写入时。
+func tightenConfigPermissions() {
+    var st = stat()
+    guard lstat(configFile, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return }
+    let cur = st.st_mode & 0o777
+    let allowed = mode_t(0o600)
+    if cur & ~allowed != 0 { _ = chmod(configFile, cur & allowed) }
+}
+
+// MARK: - 跨进程写锁
+//
+// `Config` 是整份覆盖写，而「读 → 改 → 整份写回」有**三个写入者**：菜单栏 App 的
+// 15 秒巡检与用户操作、CLI 的每条 `config` / `plan` / `nosleep` 命令、以及 App 的
+// 更新检查（它只想改 `lastUpdateCheckAt`，走的却是整份重写）。
+//
+// 没有互斥时，两个写入者的窗口一旦重叠，后写的覆盖先写的 —— **丢的是用户的一次设置**，
+// 而日志里通常只有一行无害记录。`configOnDiskUnreadable` 守住了「读失败」那一支，
+// 守不住「并发」这一支：两者是不同的缺陷，症状却一样（设置悄悄变回去）。
+
+/// 本进程已持锁的深度。flock 按 open file description 生效，**同一进程用两个 fd
+/// 去锁同一文件会互相阻塞**（不是重入），所以递归必须在这里短路，否则
+/// `updateConfig` 内层调用 `saveConfig` 会当场自死锁。
+private var configLockDepth = 0
+
+/// 在配置写锁内执行 `body`。已经持锁时直接执行（见上面的深度说明）。
+///
+/// 拿不到锁时的处理与「绝不无锁继续」不同，这是有意的：
+/// Insomnia 的事务改的是机器状态，做一半危险；这里改的是一个 JSON 字段，
+/// 无锁写的最坏后果是丢一次改动，而**让用户的命令因为别人正在写就失败**更糟。
+/// 所以等 500 ms，仍未取得就记一行日志并按尽力写入处理 —— 不静默，也不阻塞。
+func withConfigLock<T>(_ body: () -> T) -> T {
+    if configLockDepth > 0 {
+        configLockDepth += 1
+        defer { configLockDepth -= 1 }
+        return body()
+    }
+    let fd = open(configLockFile, O_RDWR | O_CREAT | O_CLOEXEC, mode_t(0o600))
+    if fd < 0 { return body() }          // 锁文件都建不了：照常写，别让配置整体不可用
+    var locked = false
+    var contended = false
+    let deadline = Date().addingTimeInterval(0.5)
+    while true {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { locked = true; break }
+        if errno != EWOULDBLOCK { break } // 不是争用（如文件系统不支持）：不必重试
+        contended = true
+        if Date() >= deadline { break }
+        usleep(20_000)
+    }
+    // 只用 close 释放，**不调 LOCK_UN**：LOCK_UN 会解掉同一 description 上所有
+    // 描述符的锁，包括子进程持有的那份。close 才是「本进程退出即释放」的语义。
+    defer { close(fd) }
+    if !locked {
+        if contended {
+            appendLogLine("配置写锁 500ms 内未取得（另一个进程正在写），本次按尽力写入处理。")
+        }
+        return body()
+    }
+    configLockDepth = 1
+    defer { configLockDepth = 0 }
+    return body()
+}
+
 /// 原子写：先写同目录临时文件再 rename。
 /// 菜单栏 App 与 CLI 守护写同一个 config.json，直接覆盖可能在崩溃瞬间留下半截 JSON，
 /// 下次读出空配置（热键回默认、模式全关）—— 这类故障极难复现，必须一开始就排除。
@@ -333,28 +473,41 @@ func lidTimeoutNeedRepair(_ d: Data) -> Bool {
 /// 不关心结果的调用点可以照旧忽略（`@discardableResult`）。
 @discardableResult
 func saveConfig(_ c: Config) -> Bool {
+    withConfigLock { saveConfigUnlocked(c) }
+}
+
+/// `saveConfig` 的无锁实现。只由 `saveConfig` 与已持锁的 `updateConfig` 调用。
+private func saveConfigUnlocked(_ c: Config) -> Bool {
     // 兜底值不许落盘，见 configOnDiskUnreadable。放在最前面：写 tmp 再 rename 同样是覆盖，
     // 连临时文件都不该生成。日志已经在 loadConfig 的兜底分支记过，这里不再重复。
     if configOnDiskUnreadable { return false }
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
     guard let d = try? enc.encode(c) else { return false }
-    let tmp = configFile + ".tmp.\(getpid())"
-    do {
-        try d.write(to: URL(fileURLWithPath: tmp))
-        try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tmp)
-        if rename(tmp, configFile) != 0 { try? fm.removeItem(atPath: tmp); return false }
-    } catch {
-        try? fm.removeItem(atPath: tmp)
-        return false
-    }
+
+    // 临时文件用 UUID 命名，不用 pid。pid 会回绕：回绕后同名文件若还在，
+    // `write(to:)` 会**覆盖**它而不是失败，于是两次写可能共用同一个临时文件。
+    let tmp = configFile + ".tmp." + UUID().uuidString
+
+    // 三个 flag 各挡一类事故：
+    //   O_EXCL    —— 「临时文件已存在」变成失败，而不是覆盖别人的半成品
+    //   O_CLOEXEC —— 子进程不会意外继承这个描述符
+    //   mode 0600 —— 权限在创建时一次性给定，不存在「先按 umask 建、再 chmod」的窗口
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode_t(0o600))
+    guard fd >= 0 else { return false }
+    // fsync 之后再 rename：否则掉电时可能留下一个「名字对、内容空」的文件。
+    let wrote = writeAll(fd, d) && fsync(fd) == 0
+    close(fd)
+    guard wrote else { try? fm.removeItem(atPath: tmp); return false }
+    if rename(tmp, configFile) != 0 { try? fm.removeItem(atPath: tmp); return false }
     return true
 }
 
-/// 清理遗留的 `config.json.tmp.<pid>`。
+/// 清理遗留的 `config.json.tmp.*`。
 ///
-/// 临时文件按 pid 命名是为了避免两个进程写同一个 tmp 互相踩，但代价是**每次异常退出
-/// （SIGKILL、崩溃、掉电）都会留下一个孤儿**。实测本机积累 31 个，最早的来自 2026-09-21。
-/// 它们不影响读取，但会一直堆积，且用户会在「配置目录里一堆看不懂的文件」时怀疑数据有问题。
+/// 临时文件按 UUID 命名，两个进程并发写不会撞车；代价是**每次异常退出
+/// （SIGKILL、崩溃、掉电）都会留下一个孤儿**。实测本机积累 31 个（那是 pid 命名时代），
+/// 最早的来自 2026-09-21。它们不影响读取，但会一直堆积，且用户会在
+/// 「配置目录里一堆看不懂的文件」时怀疑数据有问题。
 ///
 /// 只删 tmp 前缀的，不碰 config.json 本身；调用方在启动时跑一次即可（扫目录成本可忽略）。
 func cleanConfigTempFiles() {
@@ -369,8 +522,13 @@ func cleanConfigTempFiles() {
 /// 立刻重读 → 改 → 写。用于「必须先做耗时动作（spawn 进程、发网络请求）再落盘」的场合：
 /// 把读取压到写之前的一瞬间，另一端在此期间做的改动就不会被旧快照抹掉。
 /// 需要旧值做判断的，先取出来放在闭包外的局部变量里。
+///
+/// 整段在配置写锁内：这正是「读-改-写」必须原子的地方。只给 `saveConfig` 加锁是不够的 ——
+/// 那样两个写入者仍会各自读到旧值、各自改一个字段、后写的把先写的整份覆盖掉。
 func updateConfig(_ mutate: (inout Config) -> Void) {
-    var c = loadConfig()
-    mutate(&c)
-    saveConfig(c)
+    withConfigLock {
+        var c = loadConfig()
+        mutate(&c)
+        _ = saveConfigUnlocked(c)
+    }
 }

@@ -289,7 +289,7 @@ func recoverStaleNosleep() {
     guard nosleepPid() == nil, ourDaemonPids().isEmpty else { return }
     try? fm.removeItem(atPath: nosleepPidFile)
     try? fm.removeItem(atPath: nosleepStateFile)
-    guard helperInstalled(), systemSleepDisabled() else { return }
+    guard helperInstalled(), systemSleepDisabled() == true else { return }
     if let app = thirdPartySleepHolder() {
         log((L("nosleep: disablesleep 开启但无本程序守护；检测到远控软件 ") + "\(app)" + L(" 在运行，判定为其持有（保持远程可用），不复位")))
         return
@@ -300,10 +300,15 @@ func recoverStaleNosleep() {
     // 也可能本来就已被别的路径关掉。判据统一取**真实状态**（普通权限就能读），
     // 只有确认关掉了才说复位成功。这里报成功而实际还开着，用户会以为机器能睡了，
     // 而它挂着 disablesleep 一路不睡 —— 恰是「界面说没事、实际有事」那一类。
-    if systemSleepDisabled() {
+    switch systemSleepDisabled() {
+    case true?:
         log(L("nosleep: disablesleep 复位失败，系统仍不会睡眠（提权助手授权可能已失效，重装可修复）"))
-    } else {
+    case false?:
         log(L("nosleep: 检测到 disablesleep 仍开启但无守护进程，已自动复位"))
+    case nil:
+        // 读不到状态 ≠ 复位成功。既不能宣称成功（用户会以为机器能睡了），
+        // 也不能宣称失败（会误报一个不存在的故障）。说清楚「不知道」。
+        log(L("nosleep: 无法读取 disablesleep 状态，复位结果未知（请用 `lidkeep doctor` 复核）"))
     }
 }
 
@@ -742,10 +747,13 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
             _ = helperExec("off")
             // 与 recoverStaleNosleep 同一口径：回读真实状态再说话。
             // 守卫已经确认「之前确实是开的」，所以这里读到的仍是「开」只能是复位没成功。
-            if systemSleepDisabled() {
+            switch systemSleepDisabled() {
+            case true?:
                 log(L("nosleep: disablesleep 复位失败，系统仍不会睡眠（提权助手授权可能已失效，重装可修复）"))
-            } else {
+            case false?:
                 log(L("nosleep: 已复位 disablesleep=0"))
+            case nil:
+                log(L("nosleep: 无法读取 disablesleep 状态，复位结果未知（请用 `lidkeep doctor` 复核）"))
             }
         }
         // 守护退出时内屏若还处于合盖熄灭状态，**不能**照旧把亮度调回去：
@@ -806,7 +814,7 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
     // Level 2：系统级开关（需 helper），覆盖电池 + 合盖。失败则降级但必须让用户知道。
     var level = "caffeinate"
     if wantSystem {
-        if let r = helperExec("on"), r == "on", systemSleepDisabled() {
+        if let r = helperExec("on"), r == "on", systemSleepDisabled() == true {
             systemOn = true
             level = "system"
             log(L("nosleep: 系统级防睡眠已开启（disablesleep=1），覆盖电池与合盖"))
@@ -825,6 +833,40 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
     try? "\(level)|\(Date().timeIntervalSince1970)|\(systemOn ? 1 : 0)"
         .write(toFile: nosleepStateFile, atomically: true, encoding: .utf8)
     log((L("nosleep 启动 pid=") + "\(myPid)" + L(" 层级=") + "\(level)"))
+
+    // 系统级开关的持续复核：`pmset` 可以 exit 0 却毫无效果。
+    //
+    // 形态（Insomnia 作者在另一台机器上实测记录）：另一个 keep-awake 工具的 root
+    // LaunchDaemon 每 2 秒跑一次 `disablesleep 0`，于是开启时回读是 1、两秒后是 0，
+    // 合盖在会话中途睡眠 —— 而日志里已经写着「系统级防睡眠已开启」。
+    //
+    // 开启那一刻的读数不能证明它一直有效，所以这里周期复核：
+    // 发现被改回就重新开启；重开也失败才认定失效。日志只记第一次，避免每 10 秒刷一行。
+    //
+    // 为什么不用「开启后同步等 N 秒再读」：本函数是守护进程的启动路径，父进程
+    // 只有 3 秒宽限期等 pid 文件，同步等待会让它误判启动失败。黑屏路径同理 ——
+    // 等几秒等于让一块合着的屏幕亮着几秒。周期复核不占任何人的关键路径。
+    if systemOn {
+        var revertLogged = false
+        let watch = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
+            guard systemOn else { return }
+            // 只有**确认读到 0** 才当作被改回；nil（读不出）不误判，也不做动作。
+            guard systemSleepDisabled() == false else { return }
+            if let r = helperExec("on"), r == "on", systemSleepDisabled() == true {
+                if !revertLogged {
+                    revertLogged = true
+                    log(L("nosleep: 系统级开关曾被外部改回，已重新开启"))
+                }
+            } else {
+                if !revertLogged {
+                    revertLogged = true
+                    log(L("nosleep: 系统级开关被外部改回且无法恢复，电池与合盖防睡眠已失效"))
+                }
+                systemOn = false
+            }
+        }
+        RunLoop.main.add(watch, forMode: .common)
+    }
 
     // 合盖检测启用：SMC 读得到 MSLD 才开（笔记本）。台式机 / 虚拟机读不到，静默禁用。
     // LK_SIMULATE_LID_CLOSED 存在时无条件启用（冒烟测试驱动熄屏/恢复路径）。
@@ -935,15 +977,16 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
 /// `--timeout` 则本来就只约束**本次守护的寿命** —— 它结束后按方案该不该继续，由方案说话
 /// （要限住合盖时长请用 `lidTimeout`）。
 func clearLidAwake(touchPlan: Bool = true) {
+    // 状态与设置分开写。旧写法把两者读进同一个 `Config`、再整份写回 —— 那正是
+    // 「只想清一个状态标志，却顺带重写全部用户设置」的通道（见 runtime.json 的说明）。
+    if loadRuntime().lidAwake { updateRuntime { $0.lidAwake = false } }
+    guard touchPlan else { return }
     var c = loadConfig()
     var dirty = false
-    if c.lidAwake { c.lidAwake = false; dirty = true }
-    if touchPlan {
-        if batteryStatus().onBattery {
-            if c.planBattery.lid != .sleep { c.planBattery.lid = .sleep; dirty = true }
-        } else if c.planAC.lid != .sleep {
-            c.planAC.lid = .sleep; dirty = true
-        }
+    if batteryStatus().onBattery {
+        if c.planBattery.lid != .sleep { c.planBattery.lid = .sleep; dirty = true }
+    } else if c.planAC.lid != .sleep {
+        c.planAC.lid = .sleep; dirty = true
     }
     if dirty { saveConfig(c) }
 }
@@ -1096,7 +1139,7 @@ func runDaemon(keyCode: Int64, timeout: TimeInterval?) -> Never {
     // 必须在恢复显示时显式复位，否则合盖永远不睡、放在包里一直耗电。
     var nosleepSystemOn = false
     if cfg.autoNosleep, helperInstalled(),
-       let r = helperExec("on"), r == "on", systemSleepDisabled() {
+       let r = helperExec("on"), r == "on", systemSleepDisabled() == true {
         nosleepSystemOn = true
         // 写状态标记：进程被 SIGKILL 时，下次启动 recoverStaleNosleep 能据此复位 disablesleep
         try? "system|\(Date().timeIntervalSince1970)|1"
@@ -1350,7 +1393,7 @@ func runService(keyCode: Int64) -> Never {
         try? c.run()
         caff = c
         if cfg.autoNosleep, helperInstalled(),
-           let r = helperExec("on"), r == "on", systemSleepDisabled() {
+           let r = helperExec("on"), r == "on", systemSleepDisabled() == true {
             nosleepSystemOn = true
             // 状态标记：本进程被 SIGKILL 时，recoverStaleNosleep 据此复位 disablesleep
             try? "system|\(Date().timeIntervalSince1970)|1"
@@ -1652,9 +1695,9 @@ func runDoctor() -> Int32 {
             print(L("  ⚠️  提权助手版本过旧：缺少「多持有者记账」，关屏联动与手动防睡眠会互相关掉对方"))
             print(L("     → 重新安装：lidkeep nosleep install-helper --force（需输入一次密码）"))
         }
-        print((L("  系统级开关: ") + "\(systemSleepDisabled() ? L("开启（系统当前不会睡眠）") : L("关闭"))"))
+        print((L("  系统级开关: ") + systemSleepDisabledText()))
         if let pid = nosleepPid() { print((L("  守护进程: 运行中 pid=") + "\(pid)")) }
-        else if systemSleepDisabled() {
+        else if systemSleepDisabled() == true {
             if let app = thirdPartySleepHolder() {
                 print((L("  ℹ️ 无本程序守护，但检测到远控软件 ") + "\(app)" + L(" 在运行——系统级开关由其持有以保持远程可用，属正常共存，无需处理")))
             } else {
@@ -1701,8 +1744,10 @@ func runDoctor() -> Int32 {
         }
         print(L("     → 这些与本程序无关；若要让 Mac 恢复自动睡眠，需到对应应用里关闭。"))
     }
-    // 断言是「真实状态」，配置只是「意图」：两者不符才是最该报出来的问题
-    if (c.autoNosleep || c.lidAwake) && mine.isEmpty && !systemSleepDisabled() {
+    // 断言是「真实状态」，配置只是「意图」：两者不符才是最该报出来的问题。
+    // lidAwake 住在 runtime.json（它是机器状态，不是用户设置），所以另读一次。
+    let rtLidAwake = loadRuntime().lidAwake
+    if (c.autoNosleep || rtLidAwake) && mine.isEmpty && systemSleepDisabled() == false {
         warns.append(L("防睡眠未生效"))
         print(L("  ⚠️  配置要求防睡眠，但当前没有任何断言在生效中（黑屏时才会起断言）"))
     }
@@ -2111,6 +2156,7 @@ case "nosleep":
         let b = batteryStatus()
         let helper = helperInstalled()
         let cfgNow = loadConfig()
+        let rtNow = loadRuntime()
         let lidRunning = nosleepPid() != nil
         print((L("防睡眠: ") + "\(lidRunning ? L("已开启") : L("未开启"))"))
         // 以「守护是否真的在跑」为准，而不是配置里的意图值。
@@ -2118,14 +2164,14 @@ case "nosleep":
         // 报一句「开」会让用户带着「合盖也不会睡」的预期把机器塞进包里。
         let lidText: String
         if lidRunning {
-            lidText = cfgNow.lidAwake ? L("开（守护运行中，重启后自动恢复）") : L("开（由手动防睡眠持有）")
-        } else if cfgNow.lidAwake {
+            lidText = rtNow.lidAwake ? L("开（守护运行中，重启后自动恢复）") : L("开（由手动防睡眠持有）")
+        } else if rtNow.lidAwake {
             lidText = L("未生效（配置要求合盖运行，但守护未启动 —— 打开菜单栏 App 即可恢复）")
         } else {
             lidText = L("关")
         }
         print((L("  合盖模式: ") + lidText))
-        if cfgNow.lidAwake || lidRunning { printPlans(cfgNow) }
+        if rtNow.lidAwake || lidRunning { printPlans(cfgNow) }
         if lidRunning {
             let lid = SMCLid()
             if lid.open(), let closed = lid.lidClosed() {
@@ -2144,9 +2190,9 @@ case "nosleep":
         print(L("  电源: ") + pwrText2)
         print((L("  提权助手: ") + "\(helper ? L("已安装") : L("未安装（电池 / 合盖防睡眠不可用）"))"))
         if helper {
-            print((L("  系统级开关: ") + "\(systemSleepDisabled() ? L("开启（系统不会睡眠）") : L("关闭"))"))
+            print((L("  系统级开关: ") + systemSleepDisabledText()))
         }
-        if nosleepPid() == nil && helper && systemSleepDisabled() {
+        if nosleepPid() == nil && helper && systemSleepDisabled() == true {
             if let app = thirdPartySleepHolder() {
                 print((L("  ℹ️ 系统级开关由远控软件 ") + "\(app)" + L(" 持有（保持远程可用），与本程序共存，无需处理")))
             } else {
@@ -2184,7 +2230,7 @@ case "nosleep":
                 print(L("⚠️ 助手安装后校验未通过（缺少持有者记账字段），安装可能未真正生效，请重新执行"))
                 exit(1)
             }
-            if !systemSleepDisabled() { print(L("当前系统级防睡眠: 关闭（用 `lidkeep nosleep on --system` 开启）")) }
+            if systemSleepDisabled() == false { print(L("当前系统级防睡眠: 关闭（用 `lidkeep nosleep on --system` 开启）")) }
         }
         exit(ok ? 0 : 1)
 
@@ -2294,17 +2340,20 @@ case "plan":
         else { i += 1 }
     }
     if changed {
-        // 三个生效布尔必须同步到当前电源来源那套，否则守护 / 一次性模式仍按旧值跑
+        // 三个生效布尔必须同步到当前电源来源那套，否则守护 / 一次性模式仍按旧值跑。
+        // 只有前两个是设置；lidAwake 是状态，写进 runtime.json（见下面的 updateRuntime）。
         let p = batteryStatus().onBattery ? c.planBattery : c.planAC
         c.autoNosleep   = p.keepAwake
         c.keepDisplayOn = p.displayOn
-        c.lidAwake      = (p.lid == .nothing)
         // 落盘被拒（盘上那份 config.json 存在却读不出来）时必须报错退出：
         // 继续往下走会 printPlans 出一份「内存里的方案」，用户看到的是从未生效的假结果。
         guard saveConfig(c) else {
             print(L("错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。"))
             exit(1)
         }
+        // 设置写成功之后才动状态：反过来会在设置落盘失败时留下「状态说合盖不睡、
+        // 方案却写着 sleep」的分歧，而用户看到的报错是「什么都没改」。
+        updateRuntime { $0.lidAwake = (p.lid == .nothing) }
         print((L("电源方案已保存: ") + "\(configFile)"))
     }
     printPlans(c)

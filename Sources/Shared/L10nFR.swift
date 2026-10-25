@@ -305,7 +305,6 @@ let L10nFR: [String: String] = [
     "常驻服务已启动 pid=": "Service résident démarré pid=",
     "常驻服务运行中 pid=": "Service résident en cours pid=",
     "开": "Activé",
-    "开启（系统不会睡眠）": "Activé (le système ne se mettra pas en veille)",
     "开启（系统当前不会睡眠）": "Activé (le système ne se met pas en veille actuellement)",
     "开盖": "capot ouvert",
     "开（黑屏期间阻止系统睡眠，恢复显示时自动复位）": "Activé (empêche la veille système pendant l'extinction ; réinitialisation automatique à la restauration de l'écran)",
@@ -580,4 +579,8 @@ let L10nFR: [String: String] = [
     "  合盖执行: ": "  À la fermeture : ",
     "  开盖执行: ": "  À l'ouverture : ",
     "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Erreur : le fichier de configuration existe mais est illisible. L'écriture a été refusée pour ne pas écraser vos réglages. Réparez ou supprimez ce fichier, puis réessayez.",
+    "未知（pmset 未给出可判定的状态）": "Inconnu (pmset n'a renvoyé aucun état décisif)",
+    "nosleep: 无法读取 disablesleep 状态，复位结果未知（请用 `lidkeep doctor` 复核）": "nosleep: impossible de lire l'état de disablesleep, donc on ignore s'il a été réinitialisé (vérifiez avec `lidkeep doctor`)",
+    "nosleep: 系统级开关曾被外部改回，已重新开启": "nosleep: l'interrupteur de veille système a été remis à zéro de l'extérieur ; réactivé",
+    "nosleep: 系统级开关被外部改回且无法恢复，电池与合盖防睡眠已失效": "nosleep: l'interrupteur de veille système a été remis à zéro de l'extérieur et ne peut pas être rétabli ; la protection contre la veille sur batterie et capot fermé n'est plus active",
 ]

@@ -305,7 +305,6 @@ let L10nES: [String: String] = [
     "常驻服务已启动 pid=": "Servicio residente iniciado pid=",
     "常驻服务运行中 pid=": "Servicio residente en ejecución pid=",
     "开": "Activado",
-    "开启（系统不会睡眠）": "Activado (el sistema no se suspenderá)",
     "开启（系统当前不会睡眠）": "Activado (el sistema no se suspende ahora mismo)",
     "开盖": "tapa abierta",
     "开（黑屏期间阻止系统睡眠，恢复显示时自动复位）": "Activado (evita la suspensión del sistema mientras la pantalla está apagada; se restablece al restaurar la pantalla)",
@@ -580,4 +579,8 @@ let L10nES: [String: String] = [
     "  合盖执行: ": "  Al cerrar la tapa: ",
     "  开盖执行: ": "  Al abrir la tapa: ",
     "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Error: el archivo de configuración existe pero no se puede analizar. Se rechazó la escritura para no sobrescribir tu configuración. Repara o elimina ese archivo y vuelve a intentarlo.",
+    "未知（pmset 未给出可判定的状态）": "Desconocido (pmset no devolvió un estado decidible)",
+    "nosleep: 无法读取 disablesleep 状态，复位结果未知（请用 `lidkeep doctor` 复核）": "nosleep: no se pudo leer el estado de disablesleep, así que se desconoce si se restableció (compruébalo con `lidkeep doctor`)",
+    "nosleep: 系统级开关曾被外部改回，已重新开启": "nosleep: algo externo volvió a apagar el interruptor de reposo del sistema; se ha vuelto a activar",
+    "nosleep: 系统级开关被外部改回且无法恢复，电池与合盖防睡眠已失效": "nosleep: algo externo volvió a apagar el interruptor de reposo del sistema y no se puede restablecer; la protección contra el reposo con batería y tapa cerrada ya no está activa",
 ]

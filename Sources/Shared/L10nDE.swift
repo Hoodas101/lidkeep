@@ -305,7 +305,6 @@ let L10nDE: [String: String] = [
     "常驻服务已启动 pid=": "Dienst gestartet pid=",
     "常驻服务运行中 pid=": "Dienst läuft pid=",
     "开": "An",
-    "开启（系统不会睡眠）": "An (das System schläft nicht)",
     "开启（系统当前不会睡眠）": "An (das System schläft derzeit nicht)",
     "开盖": "Deckel offen",
     "开（黑屏期间阻止系统睡眠，恢复显示时自动复位）": "An (verhindert den Systemruhezustand während des Ausblendens; wird beim Wiederherstellen automatisch zurückgesetzt)",
@@ -580,4 +579,8 @@ let L10nDE: [String: String] = [
     "  合盖执行: ": "  Beim Schließen: ",
     "  开盖执行: ": "  Beim Öffnen: ",
     "错误：配置文件存在但无法解析，已拒绝写入以免覆盖你的设置。请修复或删除该文件后重试。": "Fehler: Die Konfigurationsdatei ist vorhanden, lässt sich aber nicht lesen. Der Schreibvorgang wurde abgelehnt, um Ihre Einstellungen nicht zu überschreiben. Bitte reparieren oder löschen Sie die Datei und versuchen Sie es erneut.",
+    "未知（pmset 未给出可判定的状态）": "Unbekannt (pmset lieferte keinen entscheidbaren Zustand)",
+    "nosleep: 无法读取 disablesleep 状态，复位结果未知（请用 `lidkeep doctor` 复核）": "nosleep: Der disablesleep-Status konnte nicht gelesen werden, daher ist unbekannt, ob er zurückgesetzt wurde (mit `lidkeep doctor` prüfen)",
+    "nosleep: 系统级开关曾被外部改回，已重新开启": "nosleep: Der Systemschalter für Ruhezustand wurde von außen zurückgesetzt; wieder eingeschaltet",
+    "nosleep: 系统级开关被外部改回且无法恢复，电池与合盖防睡眠已失效": "nosleep: Der Systemschalter für Ruhezustand wurde von außen zurückgesetzt und lässt sich nicht wiederherstellen; Schlafschutz bei Akkubetrieb und geschlossenem Deckel ist nicht mehr aktiv",
 ]

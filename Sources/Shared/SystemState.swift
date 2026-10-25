@@ -40,6 +40,11 @@ let base: String = {
 let stateFile = base + "/brightness.state"     // 存在即表示处于黑屏（同时保存待恢复亮度）
 let serviceFile = base + "/service.pid"        // 常驻进程（菜单栏 App 或 CLI 服务）的 pid
 let configFile = base + "/config.json"
+/// 配置写锁的载体。**永不删除**，也永不 rename。
+///
+/// 一旦 unlink 或换名字，两个进程会锁到不同 inode，互斥**静默失效** —— 没有报错，
+/// 只是不再互斥。这与锁文件本身的权限无关，是 flock 的语义决定的。
+let configLockFile = base + "/config.lock"
 let logPath = base + "/LidKeep.log"
 
 /// 追加一行日志；超过 256 KiB 时把整份轮转到 `.old`。
@@ -71,6 +76,10 @@ let nosleepStateFilePath = base + "/nosleep.state"
 /// 电量仿真钩子（仅测试用）。内容同 `LK_SIMULATE_BATTERY`：`电量,batt|ac,discharging|charging`。
 /// 环境变量只在进程启动时读一次，测「运行中拔插电源」必须靠一个能被外部改写的位置；
 /// 而且由 App 拉起的守护拿不到 App 的环境变量。文件不存在时完全走真实 pmset。
+///
+/// **只在 `LIDKEEP_DATA_DIR` 显式设置时才读这个文件**（见 `batteryStatus`）。
+/// 它曾经在生产路径下也生效，于是「同用户往配置目录写一个文件」就能改变产品行为 ——
+/// 这类「调试钩子泄漏到发布版」的问题，任何下游检查都发现不了，只能在读取处收窄。
 let simBatteryFile = base + "/_sim-battery"
 // 防睡眠 Level 2（覆盖电池与合盖）所需：caffeinate -s 按 man page 明写「仅 AC 有效」，
 // 电池与合盖只能靠 pmset disablesleep，而它需要 root。
@@ -391,8 +400,15 @@ func batteryStatus() -> Battery {
     // 测试钩子：优先环境变量，再读文件钩子（两者格式相同）。
     // 例: LK_SIMULATE_BATTERY="15,batt,discharging" lidkeep off
     // 仅供验证电量保护路径（插电的机器无法真实触发），正式使用不读取它。
-    let sims = [ProcessInfo.processInfo.environment["LK_SIMULATE_BATTERY"],
-                try? String(contentsOfFile: simBatteryFile, encoding: .utf8)]
+    //
+    // 文件钩子额外要求 `LIDKEEP_DATA_DIR` 已显式设置：生产路径下它**根本不读**。
+    // 这不是洁癖 —— `_sim-battery` 是配置目录里一个普通文件，同用户的任何进程都能写。
+    // 若它在生产路径下也生效，「往文件里写 15,batt,discharging」就等于替用户触发电量保护，
+    // 而日志里只会显示一次正常的低电量放手。测试用隔离目录，产品路径不留这个口子。
+    let env = ProcessInfo.processInfo.environment
+    let isolated = (env["LIDKEEP_DATA_DIR"].map { !$0.isEmpty }) ?? false
+    let simFromFile = isolated ? (try? String(contentsOfFile: simBatteryFile, encoding: .utf8)) : nil
+    let sims = [env["LK_SIMULATE_BATTERY"], simFromFile]
     for case let sim? in sims {
         let parts = sim.lowercased().split(separator: ",").map(String.init)
         if let p = parts.first, let v = Int(p), (0...100).contains(v) {
@@ -459,14 +475,36 @@ func helperUsable() -> Bool {
 /// 这里就恒为 false，于是 doctor 对着一个真的开着（`SleepDisabled 1`）的系统
 /// 报「系统级开关: 关闭」，`recoverStaleNosleep` 也永远不去复位残留的 disablesleep。
 /// 口诀：**读事实走无权限通道，改事实才需要 root**（改的那一步仍旧走 helperExec）。
-func systemSleepDisabled() -> Bool {
-    guard let out = runCapture("/usr/bin/pmset", ["-g"]) else { return false }
+/// 三态，而不是布尔。**nil 不是 false**。
+///
+/// 原先两处「读不到」都返回 `false`：`pmset` 没跑起来算 false，输出里没有
+/// `SleepDisabled` 行也算 false。调用方据此判定「系统级开关没开」，于是降级到
+/// `caffeinate`（仅 AC 有效）—— **而机器可能仍处于 `disablesleep=1`**，留下一个
+/// 没人记账的全局开关：界面说已降级、实际永不睡眠，正是这个程序最想避免的状态。
+///
+/// 所以判据分成三种，调用方必须显式区分：
+///   true  —— 确认开着
+///   false —— 确认关着（读到了 0）
+///   nil   —— 读不出可判定的状态（命令失败 / 输出里没有该字段）
+///
+/// 各处对 nil 的处理一律**保守**：不宣称成功、不宣称失败、不据此做不可逆动作。
+func systemSleepDisabled() -> Bool? {
+    guard let out = runCapture("/usr/bin/pmset", ["-g"]) else { return nil }
     for line in out.split(separator: "\n") where line.contains("SleepDisabled") {
         // 形如 ` SleepDisabled\t\t1`；取最后一个字段，非 0 即为「已禁用睡眠」
-        guard let v = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).last else { return false }
+        guard let v = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).last else { return nil }
         return String(v) != "0"
     }
-    return false   // 该系统已移除 disablesleep（未文档化选项）→ 视为未开启
+    return nil   // 该系统已移除 disablesleep（未文档化选项）→ 读不出，不是「关着」
+}
+
+/// 人类可读的三态描述。doctor 与状态行共用，避免两处各写一遍（历史上正是这样分叉的）。
+func systemSleepDisabledText() -> String {
+    switch systemSleepDisabled() {
+    case true?:  return L("开启（系统当前不会睡眠）")
+    case false?: return L("关闭")
+    case nil:    return L("未知（pmset 未给出可判定的状态）")
+    }
 }
 
 /// 提权助手版本是否过旧：带「持有者记账」的版本 detect 输出会带 owners= 字段。

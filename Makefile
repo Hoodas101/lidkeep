@@ -120,7 +120,8 @@ endef
 # 文案表用 wildcard 收：加一门语言只需把 L10nXX.swift 丢进 Sources/Shared/，
 # 不必再回来改这里 —— 少一处要同步的地方，就少一类「加了语言却漏加进构建」的错。
 SHARED := Sources/Shared/Version.swift $(wildcard Sources/Shared/L10n*.swift) \
-          Sources/Shared/Config.swift Sources/Shared/PowerPlan.swift \
+          Sources/Shared/Config.swift Sources/Shared/RuntimeState.swift \
+          Sources/Shared/PowerPlan.swift \
           Sources/Shared/SystemState.swift Sources/Shared/Ownership.swift \
           Sources/Shared/Notify.swift Sources/Shared/SMC.swift
 cli: version-file
@@ -142,11 +143,37 @@ build/LidKeep.app: Sources/Bar/main.swift Sources/Info.plist Sources/AppIcon.icn
 	@echo "==> 构建完成: build/LidKeep.app"
 
 install: cli app install-cli
-	@# 先删后装：直接覆盖正在运行的可执行文件会因签名缓存失效被内核 kill（exit 137）
-	-pkill -f "$(DEST)/Contents/MacOS/LidKeep" 2>/dev/null || true
+	@# 进程判定用可执行名精确匹配（-x），不用 pkill -f "$(DEST)/..."：
+	@# 后者是命令行子串匹配，会把「只是提到过这个路径」的进程一起杀掉 ——
+	@# 这正是 Sources/Shared/Ownership.swift 开头记录过的事故形态
+	@# （调试脚本的 shell 被自己刚拉起的 App 杀掉，表现为命令莫名被掐断）。
+	@# 先停再换：直接覆盖正在运行的可执行文件会因签名缓存失效被内核 kill（exit 137）。
+	-pkill -x LidKeep 2>/dev/null || true
 	@sleep 1
-	-rm -rf "$(DEST)"
-	cp -R "$(APPSRC)" "$(DEST)"
+	@# 原子替换：先装到同卷的候选目录并校验，再两次 rename 换名。
+	@# 原来是「rm -rf 后 cp -R」—— 那个窗口里机器上没有 App，cp 失败就留下半装状态，
+	@# 而用户拿到的只是 cp 的一行 stderr，不知道自己现在处于什么状态。
+	@rm -rf "$(DEST).new"
+	@cp -R "$(APPSRC)" "$(DEST).new"
+	@test -x "$(DEST).new/Contents/MacOS/LidKeep" || { \
+		echo "❌ 候选 App 缺少可执行文件，已放弃替换。" >&2; \
+		echo "   已完成: CLI 已更新到 $(BINDIR)/lidkeep；App 未改动。" >&2; \
+		rm -rf "$(DEST).new"; exit 1; }
+	@test -f "$(DEST).new/Contents/Info.plist" || { \
+		echo "❌ 候选 App 缺少 Info.plist，已放弃替换。" >&2; \
+		echo "   已完成: CLI 已更新到 $(BINDIR)/lidkeep；App 未改动。" >&2; \
+		rm -rf "$(DEST).new"; exit 1; }
+	@rm -rf "$(DEST).old"
+	@if [ -e "$(DEST)" ]; then \
+		mv "$(DEST)" "$(DEST).old" || { \
+			echo "❌ 无法移动现有 App（可能被占用），已放弃替换。" >&2; \
+			echo "   已完成: CLI 已更新到 $(BINDIR)/lidkeep；App 未改动。" >&2; \
+			rm -rf "$(DEST).new"; exit 1; }; \
+	fi
+	@mv "$(DEST).new" "$(DEST)" || { \
+		echo "❌ 替换失败，正在还原原 App。" >&2; \
+		mv "$(DEST).old" "$(DEST)" 2>/dev/null || true; exit 1; }
+	@rm -rf "$(DEST).old"
 	-xattr -dr com.apple.quarantine "$(DEST)" 2>/dev/null || true
 	@echo "==> 已安装: $(DEST) 和 $(BINDIR)/lidkeep"
 	@echo "==> 启动:   open -a LidKeep  （或在设置里勾选「登录时自动启动」）"
@@ -160,9 +187,10 @@ uninstall:
 	-launchctl bootout gui/$$(id -u)/com.lidkeep.agent 2>/dev/null || true
 	-rm -f ~/Library/LaunchAgents/com.lidkeep.bar.plist
 	-rm -f ~/Library/LaunchAgents/com.lidkeep.agent.plist
-	-pkill -f "$(DEST)/Contents/MacOS/LidKeep" 2>/dev/null || true
+	-pkill -x LidKeep 2>/dev/null || true
 	@sleep 1
 	-rm -rf "$(DEST)"
+	-rm -rf "$(DEST).new" "$(DEST).old"
 	-rm -f $(BINDIR)/lidkeep
 	@echo "==> 已卸载（配置与日志保留在 ~/Library/Application Support/LidKeep/，可手动删除）"
 
