@@ -38,7 +38,7 @@ export LK_SIMULATE_BATTERY="${LK_SIMULATE_BATTERY:-95,ac,charging}"
 B="${1:-build/lidkeep}"
 CFG="$HOME/Library/Application Support/LidKeep/config.json"
 SUP_DIR="$(dirname "$CFG")"      # 配置与状态文件同目录（_sim-battery / nosleep.pid 等）
-# 还原目标必须钉死成真实路径，不能用 $CFG：【3】会把 $CFG 指向隔离目录，
+# 还原目标必须钉死成真实路径，不能用 ${CFG}：【3】会把 ${CFG} 指向隔离目录，
 # 若它半途 abort，$CFG 指向的目录已被删掉，还原就会 cp 到一个不存在的地方。
 REAL_CFG="$CFG"
 REAL_RT="$SUP_DIR/runtime.json"
