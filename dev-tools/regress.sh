@@ -1369,6 +1369,28 @@ PYEOF
     || bad "安装仍是原地覆盖，或进程判定用了命令行子串匹配" \
         "位图=${r44}（期望 111：候选目录/换名/pkill -x）"
 
+# 45) 孤儿临时文件：两份文件的都要清，**锁文件要留着**。
+#     两份文件共用同一套「tmp → fsync → rename」，也就会留下同一类孤儿；
+#     而锁文件一旦被删，下一次锁就落在另一个 inode 上 —— 互斥静默失效，
+#     外部没有任何症状，只有「偶尔丢一次设置」。
+: > "${LIDKEEP_DATA_DIR}/config.json.tmp.orphan"
+: > "${LIDKEEP_DATA_DIR}/runtime.json.tmp.orphan"
+: > "${LIDKEEP_DATA_DIR}/config.lock"
+"$B" config >/dev/null 2>&1
+r45=$(py - "$LIDKEEP_DATA_DIR" <<'PYEOF'
+import os, sys
+names = set(os.listdir(sys.argv[1]))
+print("".join("1" if f else "0" for f in (
+    "config.json.tmp.orphan" not in names,
+    "runtime.json.tmp.orphan" not in names,
+    "config.lock" in names)))
+PYEOF
+)
+[ "$r45" = "111" ] \
+    && ok "孤儿临时文件两份都清，锁文件保留（删锁等于换 inode）" \
+    || bad "临时文件清理漏了 runtime.json，或把锁文件一起删了" \
+        "位图=${r45}（期望 111：config 清/runtime 清/锁还在）"
+
 # ---------------------------------------------------------------
 printf '\n================================\n'
 printf '通过 %d / 失败 %d\n' "$pass" "$fail"

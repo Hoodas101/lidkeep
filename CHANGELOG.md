@@ -69,6 +69,11 @@ changed).
 - **The status line no longer disagrees with the CLI.** The menu bar app now
   watches `runtime.json` as well as `config.json`, so turning the closed-lid mode
   off from a terminal updates the menu instead of leaving it reading "on".
+- **Orphaned temp files from either file are reaped at startup.** The cleanup
+  only knew about `config.json.tmp.*`, so a crash between creating and renaming a
+  `runtime.json` temp file left it behind forever. The lock file is deliberately
+  left alone — deleting it would put the next lock on a different inode, and a
+  lock nobody else can see is not a lock.
 
 ## [2.2.7] - 2026-10-11
 

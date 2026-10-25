@@ -513,8 +513,12 @@ private func saveConfigUnlocked(_ c: Config) -> Bool {
 func cleanConfigTempFiles() {
     let dir = (configFile as NSString).deletingLastPathComponent
     guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
-    let prefix = (configFile as NSString).lastPathComponent + ".tmp."
-    for name in names where name.hasPrefix(prefix) {
+    // 两份文件（config.json / runtime.json）共用同一套「tmp → fsync → rename」，
+    // 也就共用同一类孤儿：崩在 open 与 rename 之间就留下一个。只认 `.tmp.` 前缀 ——
+    // **锁文件永不删除**（删掉等于下次锁在另一个 inode 上，互斥静默失效）。
+    let prefixes = [(configFile as NSString).lastPathComponent + ".tmp.",
+                    (runtimeFile as NSString).lastPathComponent + ".tmp."]
+    for name in names where prefixes.contains(where: { name.hasPrefix($0) }) {
         try? fm.removeItem(atPath: dir + "/" + name)
     }
 }
