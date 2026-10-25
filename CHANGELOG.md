@@ -10,6 +10,66 @@ changed).
 
 ## [Unreleased]
 
+### Changed
+
+- **Machine state lives in its own file.** `lidAwake` and `lastUpdateCheckAt`
+  moved from `config.json` to `runtime.json`. They are not preferences — they are
+  "what this machine is currently doing" — and keeping them in the same
+  whole-file-rewritten document meant that recording one timestamp could rewrite
+  every setting the user had. That is exactly the failure recorded under 2.2.7: a
+  single unreadable read during an update check zeroed a 301-character lid
+  command, an 1800-second lid deadline, both power plans and an 80% battery
+  floor. Existing installs migrate on first read: the old values are copied into
+  `runtime.json` **before** the settings file is rewritten, and only when
+  `runtime.json` does not exist yet — a second migration would otherwise restore
+  a state the user has since turned off.
+
+### Added
+
+- **Writes are serialized across processes.** The app and the CLI both do
+  "read → change one field → write the whole file", and nothing stopped two of
+  them from overlapping, in which case the later write silently dropped the
+  earlier change. Writes to `config.json` / `runtime.json` now take a `flock` on
+  `config.lock` (non-blocking poll, 500 ms budget). Missing the lock logs a line
+  and writes anyway: a settings change must not fail because someone else was
+  writing at that instant. The lock file is never deleted and never renamed — a
+  lock taken on a different inode is not a lock.
+- **`nosleep on` keeps verifying the system switch.** `pmset` can exit 0 and
+  change nothing: another keep-awake tool on the same machine can flip
+  `SleepDisabled` back within seconds, and a one-shot check then reports success
+  for a machine that is not actually protected. While the system-level switch is
+  ours it is re-checked every 10 seconds; if it was turned off from outside we
+  turn it back on, and if that fails the log says so instead of leaving the
+  display reading "on".
+
+### Fixed
+
+- **"Cannot read" is no longer reported as "off".** `systemSleepDisabled()` now
+  returns `Bool?`. Previously an unreadable `pmset -g` was indistinguishable from
+  a confirmed-off switch, so `doctor` / `status` could announce "disablesleep
+  left behind, run `nosleep off`", and recovery paths could skip a reset they
+  needed or perform one they did not.
+- **Temp files are created private, not made private afterwards.** Config writes
+  now open the temp file with `O_CREAT | O_EXCL` and mode `0600` in one step,
+  under a unique UUID name, instead of creating it under the umask and
+  tightening it later. The old order left a window in which another account on
+  the machine could read a file containing the user's lid commands. An existing
+  `config.json` is also tightened to `0600` when it is read.
+- **The `_sim-battery` test hook no longer works in production.** It is a plain
+  file in the config directory, writable by any process running as the same
+  user; honouring it outside a test run meant that writing `15,batt,discharging`
+  into that file was enough to trigger the battery release path, with nothing but
+  an ordinary low-battery line in the log. The file hook now requires an
+  explicit `LIDKEEP_DATA_DIR`.
+- **Installing the app is atomic.** `make install` used to `rm -rf` the old
+  bundle and then `cp -R` the new one; a failed copy left the machine with no app
+  at all and only a line of `cp` stderr to explain it. It now stages into
+  `LidKeep.app.new`, verifies the executable and `Info.plist`, then renames —
+  and puts the old bundle back if the rename fails.
+- **The status line no longer disagrees with the CLI.** The menu bar app now
+  watches `runtime.json` as well as `config.json`, so turning the closed-lid mode
+  off from a terminal updates the menu instead of leaving it reading "on".
+
 ## [2.2.7] - 2026-10-11
 
 ### Added

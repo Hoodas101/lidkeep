@@ -25,11 +25,19 @@
 > 它是给开发脚本用的隔离开关：设上它，测试就在临时目录里跑，碰不到你正在用的这份配置。
 > 留空或不设即标准位置，行为与从前完全一致。
 
-> **重要心智模型：电源方案是真值，三个布尔是「投影」。**
+> **重要心智模型：电源方案是真值，两个布尔是「投影」。**
 > `planAC` / `planBattery`（每个都是一个 `PowerPlan`）是你真正保存下来的东西。
-> `autoNosleep` / `lidAwake` / `keepDisplayOn` 只是「当前电源来源那套方案」的派生值，
+> `autoNosleep` / `keepDisplayOn` 只是「当前电源来源那套方案」的派生值，
 > **不单独持久化**。改耗电行为请走 `lidkeep plan`（或直接编辑方案），不要只改投影布尔：
 > 周期性的方案重算会把投影重新算回去，你的改动会被无声抹掉。
+
+> **机器状态不在这个文件里。** 「合盖模式是否开着」(`lidAwake`) 与「上次检查更新的时间」
+> (`lastUpdateCheckAt`) 存在同一目录的 `runtime.json`。它们是「这台机器此刻在做什么」，
+> 不是你的偏好 —— 放在一起时，记一次时间戳就要把整份设置重写一遍，而那正是
+> 「一次读失败把全部设置归零」的通道。`runtime.json` 损坏或删除只影响状态本身
+> （最坏是重新点一次合盖开关），不会碰到你的方案、命令与电量设置。
+> 旧版本的 `config.json` 里若还有这两个键，会在第一次读取时被搬进 `runtime.json`，
+> 之后就不再出现在设置里。
 
 ## 顶层字段
 
@@ -43,7 +51,6 @@
 | `batteryAction` | Int | `0` | 触底时做什么，见下表 |
 | `hotkeyEnabled` | Bool | `true` | 是否注册全局热键；关掉后只能从菜单栏点击 |
 | `autoNosleep` | Bool | `false` | 关屏时联动防睡眠（投影，真值在方案 `keepAwake`） |
-| `lidAwake` | Bool | `false` | 合盖不睡眠长期模式（投影，真值在方案 `lid`） |
 | `lidBlackout` | Bool | `true` | 合盖时熄灭内屏（独立开关） |
 | `lidTimeout` | Double | `0` | 合盖保持唤醒的时限（秒），从**合盖那一刻**起算；`0` = 不限 |
 | `lidOnCommand` | String | `""` | 合盖熄屏后执行的命令；`""` = 不执行 |
@@ -51,7 +58,6 @@
 | `lang` | String | `"auto"` | 界面语言：`auto`(跟随系统) / `zh` / `en` / `ja` / `ko` / `de` / `fr` / `es` |
 | `keepDisplayOn` | Bool | `false` | 保持屏幕常亮（投影，真值在方案 `displayOn`） |
 | `autoCheckUpdate` | Bool | `true` | 后台自动检查更新（节流 24h） |
-| `lastUpdateCheckAt` | Double | `0` | 上次自动检查的 Unix 时间戳（仅用于节流） |
 | `schemaVersion` | Int | — | 配置 schema 版本（自动迁移用） |
 | `planAC` | PowerPlan | 见下 | 接通电源时的方案 |
 | `planBattery` | PowerPlan | 见下 | 使用电池时的方案 |
@@ -183,8 +189,25 @@ lidkeep plan --keep-awake on               # 不加 --ac/--battery = 同时改�
 ```
 
 **2. 手写 JSON（仅当你知道自己在做什么）：** 直接编辑 `planAC` / `planBattery`，
-不要只改 `autoNosleep` / `lidAwake` / `keepDisplayOn` 这三个投影，它们会被周期重算覆盖。
+不要只改 `autoNosleep` / `keepDisplayOn` 这两个投影，它们会被周期重算覆盖。
 改完保存即可，App/CLI 会重载。
+
+## runtime.json（机器状态，不是设置）
+
+同目录下的 `runtime.json` 只装两样东西：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `lidAwake` | Bool | 合盖不睡眠长期模式是否开着（真值在方案 `lid`） |
+| `lastUpdateCheckAt` | Double | 上次自动检查更新的 Unix 时间戳（仅用于 24h 节流） |
+
+两份文件都是 0600 权限，都按「写临时文件 → `fsync` → `rename`」落盘，并共用同一把
+跨进程写锁（`config.lock`，永不删除）。**不要手工编辑 `runtime.json`**：它每次都由程序
+整份重写，改它不如用菜单或 `lidkeep plan`。删掉它是安全的 —— 最坏结果是合盖模式回到关闭，
+重新点一次开关即可。
+
+> 一份文件损坏时另一份不受牵连：`config.json` 读不出来会拒绝落盘并保留你原有的设置，
+> 而 `runtime.json` 读不出来只会退回「上一次成功读到的状态」，不会影响任何偏好。
 
 ## 示例：始终接电、合盖保持唤醒、电池时老实睡觉
 

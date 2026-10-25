@@ -14,12 +14,18 @@ propose changes.
   - **One shared core, two targets.** `Sources/Shared/` is compiled into *both*
     the menu bar app (`Sources/Bar/`) and the CLI (`Sources/CLI/`). Anything
     shared belongs there.
-  - **Plans are the source of truth; the three booleans are projections.**
+  - **Plans are the source of truth; the booleans are projections.**
     `planAC` / `planBattery` (each a `PowerPlan`) are what gets persisted.
-    `autoNosleep` / `keepDisplayOn` / `lidAwake` are *derived* "what the active
-    power source's plan says right now" — they are never persisted on their own.
+    `autoNosleep` / `keepDisplayOn` are *derived* "what the active power
+    source's plan says right now" — they are never persisted on their own.
     If you change a power behavior, change the plan, not just a projection, or a
     periodic re-sync will silently undo your change.
+  - **Settings and machine state are separate files.** `config.json` holds the
+    user's preferences; `runtime.json` holds "what this machine is doing right
+    now" (`lidAwake`, `lastUpdateCheckAt`). Keep it that way: a state write must
+    never rewrite the preferences, and a corrupt `runtime.json` must never cost
+    the user a setting. Both writes go through the same cross-process `flock`
+    (`config.lock`, never deleted, never renamed).
 
 ## Development setup
 
