@@ -1659,9 +1659,12 @@ final class CardView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 10
+        // 大圆角 + 连续曲率：这是 macOS 26 起卡片的标准形状，10 那种圆角偏方。
+        layer?.cornerRadius = 14
         layer?.cornerCurve = .continuous
-        layer?.borderWidth = 0.5
+        // 不画边。之前那圈 0.5pt 的 separator 在 2x 屏上就是一条实心 1px 硬线，
+        // 正是「线条硬朗」的来源；现在靠填色差分层，边界交给玻璃本身。
+        layer?.borderWidth = 0
         applyColors()
     }
     required init?(coder: NSCoder) { fatalError("未使用 nib") }
@@ -1676,9 +1679,10 @@ final class CardView: NSView {
     private func applyColors() {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         // 半透明而不是实色：卡片下面就是窗口的毛玻璃，实色会把质感整块盖掉。
-        layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.07)
-                                       : NSColor.white.withAlphaComponent(0.62)).cgColor
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        // 深色下 0.05、浅色下 0.52 —— 比上一版再压一档，卡片是「浮起一层」而不是
+        // 「一块贴上去的灰板」。
+        layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.08)
+                                       : NSColor.white.withAlphaComponent(0.52)).cgColor
     }
 }
 
@@ -1822,7 +1826,7 @@ final class HotkeyRecorder: NSButton {
 }
 
 // MARK: - 设置面板
-final class SettingsPanel: NSObject, NSWindowDelegate {
+final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var window: NSWindow!
     private let ctl = ScreenController.shared
     private var cfg = loadConfig()          // 面板内的编辑副本，保存时才写回生效
@@ -1882,6 +1886,18 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         hkRecorder?.stopRecording()
     }
 
+    /// 多行输入框里的回车默认是**换行**。命令是一行 shell，换行会把命令从中间截断，
+    /// 而界面上看起来一切正常 —— 所以这里把回车接管成「提交并结束编辑」。
+    /// 真正要换行（往命令里写多行脚本）时用 ⌥↵。
+    func control(_ control: NSControl, textView: NSTextView,
+                 doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            control.window?.makeFirstResponder(nil)   // 结束编辑 → sendsActionOnEndEditing 提交
+            return true
+        }
+        return false
+    }
+
     /// 供外部（配置被 CLI 改动）调用。窗口还没建或已关掉时直接返回：
     /// `syncFromConfig` 里有若干隐式解包控件（helperLabel / helperBtn 等），
     /// 界面尚未构建时调用会直接崩。
@@ -1908,26 +1924,44 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private var statusTitleLabel: NSTextField!
     private var statusDetailLabel: NSTextField!
     private var battActionDetailLabel: NSTextField!
-    /// 卡片内可用宽度：窗口 600 − 页边距 18×2 − 卡片内边距 14×2 = 536，留余量给长英文。
-    private let contentWidth: CGFloat = 500
+    /// 卡片内可用宽度：窗口 600 − 页边距 18×2 − 卡片内边距 16×2 = 532。
+    /// 取满而不是留余量：留了 30 余量，输入框与说明文字就在卡片里右缘缺一截，
+    /// 看起来像没排完版。长英文靠换行（wrappingLabel）消化，不靠缩窄。
+    private let contentWidth: CGFloat = 532
     /// formRow 左侧标签宽度。统一成一个数，控件才成一条竖线。
     private let labelWidth: CGFloat = 78
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 760),
-                         styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 780),
+                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
         w.title = L("LidKeep 设置")
         w.delegate = self
         w.isReleasedWhenClosed = false
         w.center()
+        // 可缩放：内容本来就装在滚动视图里，不给缩放等于「内容多了只能滚」。
+        // 下限 600×560 是「三页各自都不用滚」的最小尺寸。
+        w.minSize = NSSize(width: 600, height: 560)
+        // 没有标题栏可拖，就只能靠空白处拖窗口。控件仍然优先拿到点击事件。
+        w.isMovableByWindowBackground = true
+        // 内容一直铺到标题栏：玻璃是一整块，红绿灯浮在上面。
+        // 不这么做的话，标题栏会是一条不透明的灰带，把窗口切成「上半截」和「下半截」，
+        // 那正是上一版看起来像旧式工具窗口的原因。
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
 
         // 毛玻璃：窗口自己不画底，交给 NSVisualEffectView 在**窗口后面**取景。
         // isOpaque=false + backgroundColor=.clear 是前提——留着实色底，模糊会被整块盖住，
         // 看起来只是「一块更灰的板子」，而不是玻璃。
         w.isOpaque = false
         w.backgroundColor = .clear
+        // .hudWindow 是**深色**材质（不随系统外观变浅）。若让它跟着浅色外观走，
+        // labelColor 会解析成黑字，压在深色玻璃上等于看不见 —— 所以整窗钉成深色外观，
+        // 卡片与文字的动态颜色也随之按深色解析。想要「浅色系统里也是浅色面板」，
+        // 就得换回 .underWindowBackground，那是另一套取舍。
+        w.appearance = NSAppearance(named: .darkAqua)
         let fx = NSVisualEffectView()
-        fx.material = .underWindowBackground
+        fx.material = .hudWindow
         fx.blendingMode = .behindWindow
         fx.state = .followsWindowActiveState
 
@@ -1944,7 +1978,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         segmented = NSSegmentedControl(labels: [L("方案"), L("电池"), L("通用")],
                                        trackingMode: .selectOne,
                                        target: self, action: #selector(onSegmentChanged(_:)))
-        segmented.segmentStyle = .rounded
+        // .automatic 让系统按当前 macOS 版本给样式：写死 .rounded 就会永远停在
+        // 旧那一套（这是「跟随最新设计语言」与「钉死某个外观」的区别）。
+        segmented.segmentStyle = .automatic
         segmented.selectedSegment = 0
         segmented.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1966,11 +2002,14 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         root.addSubview(segmented)
         root.addSubview(pageContainer)
         NSLayoutConstraint.activate([
-            segmented.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
-            segmented.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            // 居中而不是左对齐：这是 macOS 应用「偏好设置」工具栏的排法
+            // （Safari / 邮件都是居中一排），左对齐会读成「筛选器」而不是「页签」。
+            segmented.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            // 38 = 红绿灯那一行的下方。窗口现在没有标题栏底，控件直接从顶部算起。
+            segmented.topAnchor.constraint(equalTo: root.topAnchor, constant: 38),
             pageContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
             pageContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
-            pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 12),
+            pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 14),
             pageContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
         w.contentView = fx
@@ -2019,8 +2058,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         stack.addArrangedSubview(group(L("合盖运行"), stackOf([
             lidBlackoutBtn,
             formRow(L("合盖满"), lidTimeoutPop),
-            formRow(L("合盖执行"), lidOnCommandField),
-            formRow(L("开盖执行"), lidOffCommandField),
+            labeledField(L("合盖执行"), lidOnCommandField),
+            labeledField(L("开盖执行"), lidOffCommandField),
             hint(L("需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
             row([helperBtn]),
             helperLabel
@@ -2190,7 +2229,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         let s = NSStackView()
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 18
+        // 分组之间 22：新设计语言的留白比旧版更松，卡片靠距离分组而不是靠线。
+        s.spacing = 22
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }
@@ -2198,7 +2238,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         let s = NSStackView()
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 10
+        s.spacing = 12
         s.translatesAutoresizingMaskIntoConstraints = false
         for v in views { s.addArrangedSubview(v) }
         return s
@@ -2248,10 +2288,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         box.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(content)
         NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
-            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
-            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 13),
-            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -13)
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 14),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -14)
         ])
         return box
     }
@@ -2344,16 +2384,44 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     }
 
     /// 命令输入框。用等宽字体：命令里常见路径与参数，比例字体下容易看错字符。
-    /// 落盘时机是回车 / 失焦，不是每次击键 —— 每次击键都 commit() 会写盘并重建面板，
-    /// 输入框会在打字过程中反复失去焦点。
+    ///
+    /// **两行、撑满整行**：一条真实的合盖命令 300 字符上下，单行框里只看得见四十来个，
+    /// 用户改完想核对一遍得左右挪着找 —— 那不是「显示不全」，是没法用。
+    /// 关掉单行模式让它自动换行，高度固定两行，再长就在框内滚动。
+    ///
+    /// 落盘时机是回车 / 失焦：每次击键都 commit() 会写盘并重建面板，输入框会在
+    /// 打字过程中反复失去焦点。多行框里回车默认是换行，所以由 delegate 接管成提交
+    /// （见 control(_:textView:doCommandBy:)）。
     private func commandField(_ action: Selector) -> NSTextField {
         let f = NSTextField(string: "")
         f.placeholderString = L("留空 = 不执行")
         f.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         f.target = self
         f.action = action
-        f.widthAnchor.constraint(equalToConstant: 390).isActive = true
+        f.delegate = self
+        // 点走（失焦）也算改完。不显式打开时，只有回车会提交，点走等于白改 —— 静默丢改动。
+        // 这个开关在 cell 上（NSTextFieldCell），不在 NSTextField 本身。
+        (f.cell as? NSTextFieldCell)?.sendsActionOnEndEditing = true
+        f.usesSingleLineMode = false
+        f.cell?.wraps = true
+        f.cell?.isScrollable = false
+        f.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        f.heightAnchor.constraint(equalToConstant: 44).isActive = true
         return f
+    }
+
+    /// 长文本输入：标签在上、输入框在下并撑满整行。
+    /// 横向排标签会再削掉 90pt 可用宽度，而这里正是宽度最紧张的一处。
+    private func labeledField(_ label: String, _ field: NSTextField) -> NSStackView {
+        let cap = NSTextField(labelWithString: label)
+        cap.font = .systemFont(ofSize: 11)
+        cap.textColor = .secondaryLabelColor
+        let s = NSStackView(views: [cap, field])
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = 5
+        s.translatesAutoresizingMaskIntoConstraints = false
+        return s
     }
 
     // MARK: 同步
