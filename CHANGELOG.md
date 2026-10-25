@@ -10,6 +10,8 @@ changed).
 
 ## [Unreleased]
 
+## [2.2.8] - 2026-10-26
+
 ### Changed
 
 - **The settings window follows the current design language.** Four tabs became
@@ -60,24 +62,6 @@ changed).
   The one conditional item that stays — the hotkey-broken warning — moved to the
   top, where an alarm belongs.
 
-### Fixed
-
-- **No more dark strip down the right edge of the settings window.** This
-  machine has no trackpad, so `NSScroller.preferredScrollerStyle` is `.legacy`:
-  the scroll view reserved 17pt and drew a full-height dark trough. Scrollers
-  are overlay-style now, and the window height comes from the measured content
-  so the plan page does not scroll at all.
-
-- **Indented explanations no longer run past the card's right edge.** Indent is
-  a fixed-width spacer, and the label beside it was still sized for the whole
-  line — 15pt of spacer plus a 532pt label inside a 532pt parent. A `.leading`
-  stack pins only the left edge, so Auto Layout reported nothing and the text
-  simply overflowed.
-
-## [2.2.8] - 2026-10-25
-
-### Changed
-
 - **Machine state lives in its own file.** `lidAwake` and `lastUpdateCheckAt`
   moved from `config.json` to `runtime.json`. They are not preferences — they are
   "what this machine is currently doing" — and keeping them in the same
@@ -112,6 +96,18 @@ changed).
   display reading "on".
 
 ### Fixed
+
+- **No more dark strip down the right edge of the settings window.** This
+  machine has no trackpad, so `NSScroller.preferredScrollerStyle` is `.legacy`:
+  the scroll view reserved 17pt and drew a full-height dark trough. Scrollers
+  are overlay-style now, and the window height comes from the measured content
+  so the plan page does not scroll at all.
+
+- **Indented explanations no longer run past the card's right edge.** Indent is
+  a fixed-width spacer, and the label beside it was still sized for the whole
+  line — 15pt of spacer plus a 532pt label inside a 532pt parent. A `.leading`
+  stack pins only the left edge, so Auto Layout reported nothing and the text
+  simply overflowed.
 
 - **"Cannot read" is no longer reported as "off".** `systemSleepDisabled()` now
   returns `Bool?`. Previously an unreadable `pmset -g` was indistinguishable from
