@@ -552,9 +552,8 @@ let L10nFR: [String: String] = [
     // Les trois premiers sont des libellés formRow (66pt de large seulement) : rester court.
     "合盖执行": "Fermeture",
     "开盖执行": "Ouverture",
-    "合盖超过": "Capot fermé depuis plus de",
-    "后允许睡眠": "puis autoriser la veille",
-    "不限（合盖后一直保持唤醒）": "Sans limite (reste éveillé tant que le capot est fermé)",
+    "合盖时长上限": "Durée maximale capot fermé",
+    "到点后不再保持唤醒，Mac 按自己的设置睡眠": "Une fois le délai écoulé, le maintien en éveil cesse et le Mac se met en veille selon ses propres réglages",
     "留空 = 不执行": "Vide = ne rien exécuter",
     "合盖": "Capot fermé",
     "合盖已满 ": "Capot fermé depuis ",

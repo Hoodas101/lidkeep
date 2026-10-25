@@ -28,9 +28,18 @@ changed).
 
 - **Two options are renamed so their labels say what they do.** "Blank the
   built-in display when the lid closes" and "Timeout" became "Turn the internal
-  display off after closing the lid" and "Lid closed for more than *N* — then
-  allow sleep". Neither the old wording nor the old grouping said what happens
+  display off after closing the lid" and "Lid-closed time limit", the latter
+  with the consequence ("keep-awake stops, the Mac sleeps per its own settings")
+  in its tooltip. Neither the old wording nor the old grouping said what happens
   when the timer expires, which is the one thing a user cannot guess.
+
+- **The window is 600×744 instead of 600×840, and no page scrolls.** Group
+  spacing, row spacing, card padding and the command fields were each tightened
+  a notch (22→16, 12→9, 14→11, 44→38); the plan page's content went from 758pt
+  to 666pt, so the height follows the measurement instead of leaving a hundred
+  points of empty glass at the bottom. The time-limit popup also stopped being
+  290pt wide: it sized itself to its longest item, "No limit (stay awake the
+  whole time the lid is closed)", for a row that usually reads "30 minutes".
 
 - **The two shell-command fields are two lines tall and full width.** A real
   lid-close command is around 300 characters; a 390pt single-line box showed

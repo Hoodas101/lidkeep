@@ -552,9 +552,8 @@ let L10nES: [String: String] = [
     // Los tres primeros son etiquetas formRow (solo 66pt de ancho): deben ser cortas.
     "合盖执行": "Al cerrar",
     "开盖执行": "Al abrir",
-    "合盖超过": "Tapa cerrada más de",
-    "后允许睡眠": "y luego permitir reposo",
-    "不限（合盖后一直保持唤醒）": "Sin límite (sigue despierto mientras la tapa esté cerrada)",
+    "合盖时长上限": "Tiempo máximo con la tapa cerrada",
+    "到点后不再保持唤醒，Mac 按自己的设置睡眠": "Al agotarse el tiempo, deja de mantenerse despierto y el Mac se suspende según sus propios ajustes",
     "留空 = 不执行": "Vacío = no ejecutar nada",
     "合盖": "Tapa cerrada",
     "合盖已满 ": "Tapa cerrada desde hace ",

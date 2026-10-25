@@ -552,9 +552,8 @@ let L10nDE: [String: String] = [
     // Die ersten drei sind formRow-Labels (nur 66pt breit) und müssen kurz bleiben.
     "合盖执行": "Schließen",
     "开盖执行": "Öffnen",
-    "合盖超过": "Deckel geschlossen seit mehr als",
-    "后允许睡眠": "– dann Ruhezustand erlauben",
-    "不限（合盖后一直保持唤醒）": "Kein Limit (bleibt wach, solange der Deckel zu ist)",
+    "合盖时长上限": "Zeitlimit bei geschlossenem Deckel",
+    "到点后不再保持唤醒，Mac 按自己的设置睡眠": "Nach Ablauf endet das Wachhalten und der Mac schläft nach seinen eigenen Einstellungen",
     "留空 = 不执行": "Leer = nichts ausführen",
     "合盖": "Deckel geschlossen",
     "合盖已满 ": "Deckel seit ",

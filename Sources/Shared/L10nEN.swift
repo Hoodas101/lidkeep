@@ -558,9 +558,8 @@ let L10nEN: [String: String] = [
     // 前三个是设置面板里 formRow 的标签，宽度只有 66pt，必须用短词。
     "合盖执行": "On close",
     "开盖执行": "On open",
-    "合盖超过": "Lid closed for more than",
-    "后允许睡眠": "then allow sleep",
-    "不限（合盖后一直保持唤醒）": "No limit (stay awake the whole time the lid is closed)",
+    "合盖时长上限": "Lid-closed time limit",
+    "到点后不再保持唤醒，Mac 按自己的设置睡眠": "Once the time is up, keep-awake stops and the Mac sleeps per its own settings",
     "留空 = 不执行": "Empty = do nothing",
     "合盖": "Lid closed",
     "合盖已满 ": "Lid has been closed for ",

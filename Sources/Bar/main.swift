@@ -1869,7 +1869,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// 合盖保持唤醒的时限。与 timeoutChoices 分开而不是复用：那个是「黑屏兜底不启用」，
     /// 这个是「合盖后不限时长」，第一项文案差一个词、含义差很多，混用会让用户误读。
     private let lidTimeoutChoices: [(String, Double)] = [
-        (L("不限（合盖后一直保持唤醒）"), 0),
+        (L("不限"), 0),
         (L("30 分钟"), 1800), (L("1 小时"), 3600), (L("2 小时"), 7200),
         (L("4 小时"), 14400), (L("8 小时"), 28800), (L("12 小时"), 43200)
     ]
@@ -1933,9 +1933,11 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private func build() -> NSWindow {
         // 高度按**实测**内容定，不靠估：`--uitest` 的布局转储里，方案页文档视图
-        // 758pt，可视区 = 高度 − 38（分段控件）− 24（控件本身）− 14（间距）。
-        // 840 给出 764 的可视区，刚好装下，滚动条连滑块都不出现。
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 840),
+        // 666pt，可视区 = 高度 − 34（分段控件）− 24（控件本身）− 12（间距）。
+        // 744 给出 674 的可视区，刚好装下，滚动条连滑块都不出现。
+        // 上一版 840 是因为间距按 22/12/14 排的，内容 758；那一版的窗口底部
+        // 空出 100pt，正是「浪费空间」的来源。
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 744),
                          styleMask: [.titled, .closable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = L("LidKeep 设置")
@@ -2009,10 +2011,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             // （Safari / 邮件都是居中一排），左对齐会读成「筛选器」而不是「页签」。
             segmented.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             // 38 = 红绿灯那一行的下方。窗口现在没有标题栏底，控件直接从顶部算起。
-            segmented.topAnchor.constraint(equalTo: root.topAnchor, constant: 38),
+            segmented.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
             pageContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
             pageContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
-            pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 14),
+            pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 12),
             pageContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
         w.contentView = fx
@@ -2020,7 +2022,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // （传统滚动条占 17pt、覆盖式不占），而卡片与输入框的宽度是按 600 算的常量。
         // 不钉的话，同一份代码在不同「显示滚动条」系统设置下会差 17pt，
         // 表现成「右边空一小条」或「文字溢出卡片」。
-        w.setContentSize(NSSize(width: 600, height: 840))
+        w.setContentSize(NSSize(width: 600, height: 744))
         // 先把文案灌进去再让窗口显示：首轮布局若发生在「标签还是空字符串」时，
         // 换行标签算不出高度，卡片会按 0 高排一次版（截图里那条被切掉一半的状态条
         // 就是这么来的）。同步一次的代价是几毫秒，换来的是首帧就是对的。
@@ -2057,13 +2059,11 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         lidBlackoutBtn = checkbox(L("合盖后关掉内屏"), #selector(onLidBlackoutToggled(_:)))
         lidBlackoutBtn.toolTip = L("合盖后把内屏亮度降到 0，开盖自动恢复；由合盖守护执行")
         lidTimeoutPop = popup(lidTimeoutChoices, #selector(onLidTimeoutChanged(_:)))
-        // 「合盖满」不是个词（满什么？），而且 30 分钟之后发生什么没人知道。
-        // 改成一句能直接读通的：合盖超过 [30 分钟] 后允许睡眠。
-        // 这一行原来还有一个 tooltip 解释「到点自动放开」——标签自己说清楚了，
-        // 就不必再让用户把鼠标停上去。
-        let lidTimeoutSuffix = NSTextField(labelWithString: L("后允许睡眠"))
-        lidTimeoutSuffix.font = .systemFont(ofSize: 12)
-        lidTimeoutSuffix.textColor = .secondaryLabelColor
+        // 行里只放「上限」和取值，到点会发生什么交给 tooltip。
+        // 这里试过写成「合盖超过 [30 分钟] 后允许睡眠」，读是读得通，但弹窗宽度
+        // 跟着最长那一项走（「不限（合盖后一直保持唤醒）」有 14 个字），
+        // 一行里一半是空的 —— 而这个面板最缺的就是横向空间。
+        lidTimeoutPop.toolTip = L("到点后不再保持唤醒，Mac 按自己的设置睡眠")
         lidOnCommandField = commandField(#selector(onLidOnCommandChanged(_:)))
         lidOnCommandField.toolTip = L("合盖时以你的用户权限经 /bin/sh -c 执行，30 秒上限；留空则不执行")
         lidOffCommandField = commandField(#selector(onLidOffCommandChanged(_:)))
@@ -2074,7 +2074,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         stack.addArrangedSubview(group(L("合盖运行"), stackOf([
             lidBlackoutBtn,
-            formRow(L("合盖超过"), row([lidTimeoutPop, lidTimeoutSuffix])),
+            formRow(L("合盖时长上限"), lidTimeoutPop),
             labeledField(L("合盖执行"), lidOnCommandField),
             labeledField(L("开盖执行"), lidOffCommandField),
             // 一句话同时回答两个「为什么」：为什么合盖了还要管屏幕（因为画面没停），
@@ -2250,8 +2250,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let s = NSStackView()
         s.orientation = .vertical
         s.alignment = .leading
-        // 分组之间 22：新设计语言的留白比旧版更松，卡片靠距离分组而不是靠线。
-        s.spacing = 22
+        // 分组之间 16：卡片靠距离分组而不是靠线。22 在 840 高的窗口里松得浪费，
+        // 16 仍然明显大于卡片内部的 9，层级不会被拉平。
+        s.spacing = 16
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }
@@ -2259,7 +2260,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let s = NSStackView()
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 12
+        s.spacing = 9
         s.translatesAutoresizingMaskIntoConstraints = false
         for v in views { s.addArrangedSubview(v) }
         return s
@@ -2311,8 +2312,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
             content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
-            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 14),
-            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -14)
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 11),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -11)
         ])
         return box
     }
@@ -2337,8 +2338,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: holder.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: holder.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: holder.topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: holder.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -12),
             // 文档视图宽度跟随可视区：分组盒才能撑满整列
             holder.widthAnchor.constraint(equalTo: sv.contentView.widthAnchor)
         ])
@@ -2439,7 +2440,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         f.cell?.wraps = true
         f.cell?.isScrollable = false
         f.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
-        f.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        f.heightAnchor.constraint(equalToConstant: 38).isActive = true
         return f
     }
 
@@ -2452,7 +2453,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let s = NSStackView(views: [cap, field])
         s.orientation = .vertical
         s.alignment = .leading
-        s.spacing = 5
+        s.spacing = 4
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }
