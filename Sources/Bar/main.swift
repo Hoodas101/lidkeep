@@ -1932,17 +1932,19 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let labelWidth: CGFloat = 78
 
     private func build() -> NSWindow {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 780),
-                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+        // 820 是「方案页一次显示完、不用滚」的高度：上一版 780 时实测内容 744pt
+        // （见 --uitest 的布局转储），可视区只有 704，最后那张卡片被窗口下缘切掉半截。
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 820),
+                         styleMask: [.titled, .closable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = L("LidKeep 设置")
         w.delegate = self
         w.isReleasedWhenClosed = false
         w.center()
-        // 可缩放：内容本来就装在滚动视图里，不给缩放等于「内容多了只能滚」。
-        // 下限 600×560 是「三页各自都不用滚」的最小尺寸。
-        w.minSize = NSSize(width: 600, height: 560)
-        // 没有标题栏可拖，就只能靠空白处拖窗口。控件仍然优先拿到点击事件。
+        // 不开放缩放：卡片、输入框、说明文字的宽度都是按 600 算死的常量
+        // （contentWidth = 532），拉宽窗口只会让它们停在原处、右边空出一片。
+        // 要「看得更多」就加高，内容本来就在滚动视图里。
+        // 没有标题栏可拖，就只能靠空白处拖窗口；控件仍然优先拿到点击事件。
         w.isMovableByWindowBackground = true
         // 内容一直铺到标题栏：玻璃是一整块，红绿灯浮在上面。
         // 不这么做的话，标题栏会是一条不透明的灰带，把窗口切成「上半截」和「下半截」，
@@ -2091,7 +2093,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         statusTitleLabel.preferredMaxLayoutWidth = contentWidth - 24
         statusTitleLabel.widthAnchor.constraint(equalToConstant: contentWidth - 24).isActive = true
 
-        statusDetailLabel = hint("")
+        // 缩进 15 = 圆点 7 + 行内间距 8，所以文字宽度要少这 15
+        statusDetailLabel = hint("", width: contentWidth - 15)
         statusDetailLabel.textColor = .systemOrange
         statusDetailLabel.isHidden = true
 
@@ -2129,7 +2132,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
         // 三个动作只显示**当前选中**那一个的说明：三条说明并排时，读者要自己
         // 挑出「我选的那条」再读，等于把选择成本又加了一遍。
-        battActionDetailLabel = hint("")
+        // 缩进 20（indent 的宽度），文字宽度相应少 20
+        battActionDetailLabel = hint("", width: contentWidth - 20)
         var views: [NSView] = []
         for a in BatteryAction.allCases {
             let b = NSButton(radioButtonWithTitle: a.title, target: self,
@@ -2322,18 +2326,24 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return sv
     }
     /// 说明文字：11pt 三级灰。比正文轻一档，读得到但不会跟控件抢注意力。
-    private func wrapLabel(_ text: String) -> NSTextField {
+    ///
+    /// `width` 默认是整行宽，**被缩进的说明必须传 `contentWidth - 缩进量`**：
+    /// 缩进是靠左边塞一个定宽占位实现的，标签本身若仍按整行算，两者相加就比
+    /// 父栈宽 15/20pt，文字会溢出卡片右缘 —— 而 Auto Layout 不会报错
+    /// （父栈是 .leading 对齐，只钉左缘，不钉右缘）。
+    private func wrapLabel(_ text: String, width: CGFloat? = nil) -> NSTextField {
+        let w = width ?? contentWidth
         let l = NSTextField(wrappingLabelWithString: text)
         l.font = .systemFont(ofSize: 11)
         l.textColor = .secondaryLabelColor
-        // 宽度必须显式钉死：只给 preferredMaxLayoutWidth 时，NSBox 里的高度
-        // 按这个宽度算、实际宽度却由盒子决定，两者不一致就会把最后一行裁掉。
-        l.preferredMaxLayoutWidth = contentWidth
-        l.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        // 宽度必须显式钉死：只给 preferredMaxLayoutWidth 时，卡片里的高度
+        // 按这个宽度算、实际宽度却由容器决定，两者不一致就会把最后一行裁掉。
+        l.preferredMaxLayoutWidth = w
+        l.widthAnchor.constraint(equalToConstant: w).isActive = true
         return l
     }
-    private func hint(_ text: String) -> NSTextField {
-        let l = wrapLabel(text)
+    private func hint(_ text: String, width: CGFloat? = nil) -> NSTextField {
+        let l = wrapLabel(text, width: width)
         l.textColor = .tertiaryLabelColor
         return l
     }
@@ -2842,6 +2852,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 措辞/勾选/隐藏状态只靠读代码是验证不了的（曾经出现过「菜单上写着某个开关、
         // 实际点开根本不是那回事」）。这里给出一个可被脚本核对的落点。
         if CommandLine.arguments.contains("--uitest") {
+            // 本程序是 LSUIElement（只有菜单栏图标、没有 Dock 图标），这类进程
+            // 调 NSApp.activate 也常被系统按「后台进程」处理，窗口照样压在别人后面 ——
+            // 于是 --uitest 的截图里根本看不见窗口。临时切成普通前台进程即可，
+            // 只在这个调试分支里生效，正常启动不受影响。
+            NSApp.setActivationPolicy(.regular)
             blog("bar: uitest 菜单文案 —— \(menuDump())")
             openSettings(nil)
             Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { _ in
