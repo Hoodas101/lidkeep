@@ -29,6 +29,13 @@ changed).
   stops that daemon and starts a fresh system-level one. Unreadable state is
   left alone: one failed read must not kill a healthy daemon.
 
+- **The downgrade notice no longer tells you to install something you already
+  have.** `helperExec` comes back empty for any failure, an expired sudo
+  authorisation included, and the notification read "the privileged helper is
+  not installed". Following that advice changed nothing, and the only way to
+  learn why was to read the log. It now says the helper is unavailable, which
+  is true in both cases.
+
 ## [2.2.8] - 2026-10-26
 
 ### Changed

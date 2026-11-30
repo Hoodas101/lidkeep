@@ -419,7 +419,7 @@ let L10nES: [String: String] = [
     "防睡眠已在运行 pid=": "El anti-suspensión ya está en ejecución pid=",
     "防睡眠已开启 pid=": "Anti-suspensión activado pid=",
     "防睡眠未在运行": "El anti-suspensión no está en ejecución",
-    "防睡眠降级为「仅电源适配器」：未安装提权助手，电池与合盖仍会睡眠": "Anti-suspensión degradado a «solo con corriente»: el asistente privilegiado no está instalado, así que con batería y con la tapa cerrada el Mac sigue suspendiéndose",
+    "防睡眠降级为「仅电源适配器」：提权助手不可用，电池与合盖仍会睡眠": "Anti-suspensión degradado a «solo con corriente»: el asistente privilegiado no está disponible, así que con batería y con la tapa cerrada el Mac sigue suspendiéndose",
     "黑屏中": "Pantalla apagada",
     "黑屏后": "Tras el apagado",
     "（Carbon 链路，无需授权）": "(vía Carbon, sin permisos)",

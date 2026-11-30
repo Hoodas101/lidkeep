@@ -419,7 +419,7 @@ let L10nDE: [String: String] = [
     "防睡眠已在运行 pid=": "Wachhalten läuft bereits pid=",
     "防睡眠已开启 pid=": "Wachhalten aktiviert pid=",
     "防睡眠未在运行": "Wachhalten läuft nicht",
-    "防睡眠降级为「仅电源适配器」：未安装提权助手，电池与合盖仍会睡眠": "Wachhalten auf \"nur Netzteil\" herabgestuft: Der privilegierte Helfer ist nicht installiert, daher schläft der Mac im Akkubetrieb und bei geschlossenem Deckel weiterhin",
+    "防睡眠降级为「仅电源适配器」：提权助手不可用，电池与合盖仍会睡眠": "Wachhalten auf \"nur Netzteil\" herabgestuft: Der privilegierte Helfer ist nicht verfügbar, daher schläft der Mac im Akkubetrieb und bei geschlossenem Deckel weiterhin",
     "黑屏中": "Ausgeblendet",
     "黑屏后": "Nach dem Ausblenden",
     "（Carbon 链路，无需授权）": "(Carbon-Pfad, keine Freigabe nötig)",

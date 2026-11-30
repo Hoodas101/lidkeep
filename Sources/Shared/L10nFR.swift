@@ -419,7 +419,7 @@ let L10nFR: [String: String] = [
     "防睡眠已在运行 pid=": "L'anti-veille est déjà en cours pid=",
     "防睡眠已开启 pid=": "Anti-veille activé pid=",
     "防睡眠未在运行": "L'anti-veille n'est pas en cours",
-    "防睡眠降级为「仅电源适配器」：未安装提权助手，电池与合盖仍会睡眠": "Anti-veille réduit à « secteur uniquement » : l'assistant privilégié n'est pas installé, la batterie et le capot fermé se mettent donc toujours en veille",
+    "防睡眠降级为「仅电源适配器」：提权助手不可用，电池与合盖仍会睡眠": "Anti-veille réduit à « secteur uniquement » : l'assistant privilégié est indisponible, la batterie et le capot fermé se mettent donc toujours en veille",
     "黑屏中": "Écran éteint",
     "黑屏后": "Après extinction",
     "（Carbon 链路，无需授权）": "(via Carbon, aucune autorisation requise)",

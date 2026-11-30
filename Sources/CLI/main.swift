@@ -824,7 +824,7 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
             // 所以这条只会弹在用户手动 `nosleep on --system` 的路径上 ——
             // 而那正是用户反复重试的场景：降级了、没达到预期、再敲一次。
             // 缺助手不会自己变好，不去重就是每敲一次灌一条。
-            notify(L("防睡眠降级为「仅电源适配器」：未安装提权助手，电池与合盖仍会睡眠"),
+            notify(L("防睡眠降级为「仅电源适配器」：提权助手不可用，电池与合盖仍会睡眠"),
                    key: "helper-missing")
         }
     }

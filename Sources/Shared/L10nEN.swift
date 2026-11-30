@@ -415,7 +415,7 @@ let L10nEN: [String: String] = [
     "防睡眠已在运行 pid=": "Anti-sleep is already running pid=",
     "防睡眠已开启 pid=": "Anti-sleep enabled pid=",
     "防睡眠未在运行": "Anti-sleep is not running",
-    "防睡眠降级为「仅电源适配器」：未安装提权助手，电池与合盖仍会睡眠": "Anti-sleep downgraded to \"AC power only\": the privileged helper is not installed, so battery and closed lid still sleep",
+    "防睡眠降级为「仅电源适配器」：提权助手不可用，电池与合盖仍会睡眠": "Anti-sleep downgraded to \"AC power only\": the privileged helper is unavailable, so battery and closed lid still sleep",
     "黑屏中": "Blanked",
     "黑屏后": "After blanking",
     "（Carbon 链路，无需授权）": "(Carbon path, no grants needed)",
