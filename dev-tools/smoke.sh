@@ -128,7 +128,13 @@ cleanup() {
             # 而且不报错 —— 比不还原更危险。
             # 助手不可用（未安装 / 授权失效）时，`nosleep on --system` 自己会退回进程级，
             # 下面按真实层级判一次，退化了就明确喊出来。
-            "$B" nosleep on --system >/dev/null 2>&1 || true
+            #
+            # 优先用**已安装**的 CLI：守护的 cmdline 会钉成启动它的那个路径，用 build/ 里的
+            # 临时二进制拉起来，`make clean` 一删就留下一个指向已删除文件的进程，而且与
+            # App 自己拉起的那个（它用安装路径）不一致。测试机没有装 CLI，才退回 ${B}。
+            restore_cli="$B"
+            command -v lidkeep >/dev/null 2>&1 && restore_cli="lidkeep"
+            "$restore_cli" nosleep on --system >/dev/null 2>&1 || true
             new_pid=""
             for _ in 1 2 3 4 5 6 7 8 9 10; do
                 new_pid="$(cat "$REAL_PID" 2>/dev/null || true)"

@@ -1481,7 +1481,10 @@ s = open(sys.argv[1]).read()
 # 另外还有 4 处（【13】【14】【16】的用例自己会起系统级守护）。只查那个短语的话，
 # 把还原那行的 `--system` 删掉，判据仍会被那 4 处满足 —— 正是本项目反复踩到的假绿灯。
 PIDF = "nosleep" + ".pid"
-RESTORE = '"$B" nosleep on --system >/dev/null 2>&1 || true'
+# 用「不带变量前缀」的完整语句做锚点：还原那行的 CLI 可能是 ${B}，也可能是已安装的
+# `lidkeep`（守护的 cmdline 会钉成启动路径，用 build/ 里的临时二进制拉起来，
+# `make clean` 之后就成了指向已删除文件的进程）。锚点不该钉死是哪一个。
+RESTORE = 'nosleep on --system >/dev/null 2>&1 || true'
 print("".join("1" if f else "0" for f in (
     'PRE_LID_PID="$(cat "$SUP_DIR/%s"' % PIDF in s,
     'if [ -n "${PRE_LID_PID:-}" ]; then' in s,
