@@ -131,6 +131,17 @@ make l10n-audit     # audit-l10n-concat.py — run by hand after touching string
 make copy-preview   # render the composed strings in all seven languages
 ```
 
+**Add the row by hand.** `dev-tools/` used to carry nine one-off
+`sync-*-l10n.py` scripts that inserted a batch of keys into all six tables; they
+are gone. They were written for a specific release, anchored on a neighbouring
+key, and never re-checked — by the time they were removed, four of them still
+inserted a **second copy** of keys that already existed, which is exactly the
+duplicate-key error `check-l10n.py` blocks on (and a Swift dictionary literal
+with a repeated key picks one of the two at random). The insertion itself is
+trivial; the anchor logic is what made it fragile. If a batch ever needs to be
+bigger than a handful, write the script for that commit only and delete it with
+the commit.
+
 `check-l10n.py` blocks on the four structural errors (call site missing from the
 table, dead key, orphan key, duplicate key) plus a fifth: **a translation that is
 byte-identical to its Chinese key**, which is almost always untranslated. A few
