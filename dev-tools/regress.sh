@@ -1435,18 +1435,63 @@ PYEOF
 r47=$(py - "dev-tools/smoke.sh" <<'PYEOF'
 import sys
 s = open(sys.argv[1]).read()
+
 # 三条判据都必须是**完整语句**，不能只查文件名：备份行与还原行含有同一个文件名，
 # 只查文件名的话，删掉备份、只留还原，判据照样成立（实测放过了这个变异）。
+#
+# 还原允许两种写法：直接 `cp` 到真实路径，或「先 cp 到同目录临时名、再 mv 覆盖」。
+# 后者是**原子替换** —— 非原子的 `cp` 会先截断再写，常驻 App 的 15 秒巡检读到中间态，
+# 日志里就出现「config.json 存在但无法解析」（实测踩到过）。判据只认**落点是真实路径**，
+# 不认具体动词：否则等于用测试把某一种实现方式钉死，改进实现反而要改测试。
+def restores(backup, real, tmp):
+    if ('cp %s "%s"' % (backup, real)) in s:
+        return True
+    return (('cp %s "$%s"' % (backup, tmp)) in s
+            and ('mv -f "$%s" "%s"' % (tmp, real)) in s)
+
 print("".join("1" if f else "0" for f in (
     'cp "$REAL_RT" /tmp/bs_runtime_user_backup.json' in s,
-    'cp /tmp/bs_runtime_user_backup.json "$REAL_RT"' in s,
-    'cp /tmp/bs_cfg_user_backup.json "$REAL_CFG"' in s)))
+    restores('/tmp/bs_runtime_user_backup.json', '$REAL_RT', 'tmp_rt'),
+    restores('/tmp/bs_cfg_user_backup.json', '$REAL_CFG', 'tmp_cfg'))))
 PYEOF
 )
 [ "$r47" = "111" ] \
     && ok "smoke 备份并还原 runtime.json，还原目标是真实路径" \
     || bad "smoke 没有还原用户的状态文件（跑完测试合盖模式就没了）" \
         "位图=${r47}（期望 111：有备份/有还原/还原到真实路径）"
+
+# 48) smoke 必须把**守护进程**放回去，而且必须是系统级。
+#
+#     上一条只证明「两个 JSON 回去了」。文件回去不等于运行态回去：`nosleep off` 的清理
+#     是**全机**语义（按可执行文件认归属，不认 pid 文件属于哪个数据目录），所以【7】
+#     会真的停掉用户正在用的守护，而 `LIDKEEP_DATA_DIR` 隔离不了它。跑完菜单显示
+#     「合盖不睡：开」、合上盖子照样睡，日志里一行异常都没有。
+#
+#     三条判据缺一不可：
+#       a) 跑前记下 pid —— 没有快照就无从判断该不该拉起；
+#       b) 只在「跑前有」时拉起 —— 无条件拉起等于替用户打开合盖不睡，比不还原更糟；
+#       c) 拉起时带 --system —— 不带它起的是进程级 caffeinate，挡不住合盖睡眠，
+#         等于把一个看起来开着、合上就睡的摆设当成「已恢复」。
+r48=$(py - "dev-tools/smoke.sh" <<'PYEOF'
+import sys
+s = open(sys.argv[1]).read()
+# 锚点用拼接构造：完整字面量若同时出现在断言里，全局变异会连断言一起改掉（r24 的教训）。
+#
+# 第三条必须是**带 `|| true` 的完整语句**：`"$B" nosleep on --system` 在 smoke.sh 里
+# 另外还有 4 处（【13】【14】【16】的用例自己会起系统级守护）。只查那个短语的话，
+# 把还原那行的 `--system` 删掉，判据仍会被那 4 处满足 —— 正是本项目反复踩到的假绿灯。
+PIDF = "nosleep" + ".pid"
+RESTORE = '"$B" nosleep on --system >/dev/null 2>&1 || true'
+print("".join("1" if f else "0" for f in (
+    'PRE_LID_PID="$(cat "$SUP_DIR/%s"' % PIDF in s,
+    'if [ -n "${PRE_LID_PID:-}" ]; then' in s,
+    RESTORE in s)))
+PYEOF
+)
+[ "$r48" = "111" ] \
+    && ok "smoke 会把用户的合盖守护按系统级放回去（跑完测试仍然挡得住合盖）" \
+    || bad "smoke 只还原文件、不还原守护进程（跑完测试合盖保护是关着的）" \
+        "位图=${r48}（期望 111：有 pid 快照/只在跑前有守护时拉起/拉起用 --system）"
 
 # ---------------------------------------------------------------
 printf '\n================================\n'

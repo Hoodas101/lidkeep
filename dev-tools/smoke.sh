@@ -42,6 +42,7 @@ SUP_DIR="$(dirname "$CFG")"      # 配置与状态文件同目录（_sim-battery
 # 若它半途 abort，$CFG 指向的目录已被删掉，还原就会 cp 到一个不存在的地方。
 REAL_CFG="$CFG"
 REAL_RT="$SUP_DIR/runtime.json"
+REAL_PID="$SUP_DIR/nosleep.pid"
 pass=0; fail=0; skip=0
 # 【15】用的诱饵进程（命令行里带路径字样、可执行文件却不是本程序）。声明在 cleanup 之前，
 # 半途中断时也能被收走，不会留一个 60 秒的 sleep 挂在系统里。
@@ -64,6 +65,23 @@ cp "$CFG" /tmp/bs_cfg_user_backup.json 2>/dev/null || true
 # 只还原 config.json 已经不够了 —— lidAwake 早就搬出那份文件。
 cp "$REAL_RT" /tmp/bs_runtime_user_backup.json 2>/dev/null || true
 
+# ---- 运行态快照 ----
+#
+# 上面两份备份还原的是**文件**，不是**运行态**。【7】里那句 `nosleep off` 真的会停掉
+# 用户正在用的合盖守护 —— 它的清理是**全机**语义（按可执行文件认归属），不认 pid 文件
+# 属于哪个数据目录，所以 `LIDKEEP_DATA_DIR` 隔离不了它。跑完 runtime.json 仍写着
+# lidAwake=true，守护进程却已经没了：菜单说「合盖不睡：开」，合上盖子照样睡。
+#
+# 快照只记「跑前有没有守护」。层级不在这里记：还原时一律请求系统级（见 cleanup），
+# 因为进程级 caffeinate 挡不住合盖睡眠，照着一个已经降级的状态还原，等于把
+# 「看起来开着、合上就睡」当成基准固化下来。
+PRE_LID_PID="$(cat "$SUP_DIR/nosleep.pid" 2>/dev/null || true)"
+# pid 文件残留但进程已死（上一轮崩在清理之前）不算「跑前有守护」，否则会凭空拉起一个
+# —— 那等于替用户打开合盖不睡，比不还原更糟。
+if [ -n "$PRE_LID_PID" ] && ! kill -0 "$PRE_LID_PID" 2>/dev/null; then
+    PRE_LID_PID=""
+fi
+
 # 清场 + 兜底还原。
 # 电量模拟钩子是**上一轮被中断的测试**最可能的残留：留着它，常驻 App 会以为电量只剩
 # 10%，电量触底动作立刻触发并把用户的方案改掉。实测踩过：一次冒烟莫名报「方案被回写
@@ -77,13 +95,63 @@ cleanup() {
     # 隔离目录兜底：若【3】中途 abort，切回真实目录那段没跑到，这里把它收走。
     rm -rf "${LIDKEEP_DATA_DIR:-}"
     if [ -f /tmp/bs_cfg_user_backup.json ]; then
-        cp /tmp/bs_cfg_user_backup.json "$REAL_CFG" 2>/dev/null
+        # **原子替换**：`cp` 是先截断再写，常驻 App 的 15 秒巡检正好读到中间态，日志里
+        # 就会留下「config.json 存在但无法解析」，P0 守卫随之关掉一整轮写入通道。
+        # 实测：一次 make test 就踩到过。同目录 mv 是原子的，App 只会看到旧文件或新文件。
+        tmp_cfg="$REAL_CFG.restore.$$"
+        if cp /tmp/bs_cfg_user_backup.json "$tmp_cfg" 2>/dev/null; then
+            mv -f "$tmp_cfg" "$REAL_CFG"
+        fi
+        rm -f "$tmp_cfg" 2>/dev/null || true
     fi
     # 状态同理。不还原就等于「跑一次 make test，用户的合盖模式被关掉」：
     # App 在跑时它会在 15 秒内按方案把守护装回来（日志里那行「标志被外部改为关」
     # 就是这一串反应），但 App 没在跑时没有人替它恢复。
     if [ -f /tmp/bs_runtime_user_backup.json ]; then
-        cp /tmp/bs_runtime_user_backup.json "$REAL_RT" 2>/dev/null
+        tmp_rt="$REAL_RT.restore.$$"
+        if cp /tmp/bs_runtime_user_backup.json "$tmp_rt" 2>/dev/null; then
+            mv -f "$tmp_rt" "$REAL_RT"
+        fi
+        rm -f "$tmp_rt" 2>/dev/null || true
+    fi
+
+    # 运行态还原 —— 必须是**最后一步**：先把配置放回原样，守护才会按用户原本的方案启动。
+    # 判据只看「跑前有、现在没有」：跑前就没有守护的话不能凭空拉起一个，那等于替用户
+    # 打开了合盖不睡，比不还原更糟。
+    if [ -n "${PRE_LID_PID:-}" ]; then
+        cur_pid="$(cat "$REAL_PID" 2>/dev/null || true)"
+        if [ -z "$cur_pid" ] || ! kill -0 "$cur_pid" 2>/dev/null; then
+            echo
+            echo "  ↻ 跑前有合盖守护（pid=${PRE_LID_PID}），正在按原方案拉回…"
+            # **一律按系统级还原。** 不带 --system 起的是进程级 caffeinate，而进程级
+            # 挡不住合盖睡眠：照着降级状态还原，等于把「看起来开着、合上就睡」固化下来，
+            # 而且不报错 —— 比不还原更危险。
+            # 助手不可用（未安装 / 授权失效）时，`nosleep on --system` 自己会退回进程级，
+            # 下面按真实层级判一次，退化了就明确喊出来。
+            "$B" nosleep on --system >/dev/null 2>&1 || true
+            new_pid=""
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                new_pid="$(cat "$REAL_PID" 2>/dev/null || true)"
+                if [ -n "$new_pid" ] && kill -0 "$new_pid" 2>/dev/null; then break; fi
+                sleep 0.5
+            done
+            new_level="$(cut -d'|' -f1 "$SUP_DIR/nosleep.state" 2>/dev/null || true)"
+            if [ -n "$new_pid" ] && kill -0 "$new_pid" 2>/dev/null; then
+                if [ "$new_level" = "system" ]; then
+                    echo "  ✓ 合盖守护已恢复（pid=${new_pid}，系统级）"
+                else
+                    # 层级没到系统级必须喊出来：用户以为合盖不睡开着，实际挡不住合盖。
+                    echo "  ⚠ 合盖守护已拉起，但只到 ${new_level:-未知} 级 —— 没到系统级" >&2
+                    echo "    进程级挡不住合盖睡眠。排查：lidkeep doctor，或重装提权助手。" >&2
+                    echo "    重试：先 lidkeep nosleep off，再 lidkeep nosleep on --system。" >&2
+                fi
+            else
+                # 恢复失败必须喊出来，不能静默：用户此刻的合盖保护是关着的。
+                echo "  ✗ 合盖守护未能自动恢复 —— 你的「合盖不睡」现在是关着的。" >&2
+                echo "    手动恢复：lidkeep nosleep on" >&2
+                echo "    或打开菜单栏 App（它会按方案自行拉起）。" >&2
+            fi
+        fi
     fi
 }
 trap cleanup EXIT
