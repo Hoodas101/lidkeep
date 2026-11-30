@@ -589,7 +589,24 @@ final class ScreenController {
         }
         let running = lidDaemonPid() != nil
         if want {
-            if running { return true }
+            if running {
+                // 进程级守护挡不住合盖睡眠。方案要求「合盖不睡」时，**光有进程不算满足**：
+                // 它可能是 `lidkeep nosleep on`（文档写明的「仅接电源时有效」模式）留下的，
+                // 也可能是系统级开关被外部工具改回、守护自己降级之后的残骸。
+                // 旧写法见进程在就 return，于是这类守护一直挂着，菜单说「开」而合盖就睡，
+                // 只有重启 App 才会被启动路径修好。
+                //
+                // 判据只认**明确读到非 system**：读不出（文件缺失 / 半写）时不动手，
+                // 否则一次读失败就会杀掉一个健康的守护。
+                if let info = nosleepInfoStatus(), info.level != "system" {
+                    blog("bar: 合盖守护停在 \(info.level) 级（\(why)），重启以恢复系统级")
+                    // persist: false —— 这是修运行状态，不是改用户设置；
+                    // touchPlan: false —— 同理，方案里用户的「合盖不睡」必须留着。
+                    _ = setLidAwake(false, persist: false, touchPlan: false)
+                } else {
+                    return true
+                }
+            }
             // 自动路径不得撤销本轮「到点放开」。只挡周期巡检是不够的：插拔电源、
             // App 启动恢复、外部改配置这些**用户没做任何动作**的路径同样会把守护拉回来，
             // 于是用户设的「合盖满 N 分钟就放开」被无声重置，他看到的是一直不睡，

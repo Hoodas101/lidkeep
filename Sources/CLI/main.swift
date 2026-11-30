@@ -829,9 +829,17 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
         }
     }
 
+    // 状态文件在本进程内的**唯一写入口**。降级时必须重写：`status`、菜单栏与 App 巡检
+    // 判断「现在是什么层级」都只读这个文件，守护自己知道失效而外面不知道，
+    // 就是三方一致地说「合盖不睡已开启」、实际挡不住合盖。
+    let startedAt = Date().timeIntervalSince1970
+    func writeState(level: String, systemOn: Bool) {
+        try? "\(level)|\(startedAt)|\(systemOn ? 1 : 0)"
+            .write(toFile: nosleepStateFile, atomically: true, encoding: .utf8)
+    }
+
     try? String(myPid).write(toFile: nosleepPidFile, atomically: true, encoding: .utf8)
-    try? "\(level)|\(Date().timeIntervalSince1970)|\(systemOn ? 1 : 0)"
-        .write(toFile: nosleepStateFile, atomically: true, encoding: .utf8)
+    writeState(level: level, systemOn: systemOn)
     log((L("nosleep 启动 pid=") + "\(myPid)" + L(" 层级=") + "\(level)"))
 
     // 系统级开关的持续复核：`pmset` 可以 exit 0 却毫无效果。
@@ -863,6 +871,11 @@ func runNosleepDaemon(timeout: TimeInterval?, wantSystem: Bool, lidTimeout: Time
                     log(L("nosleep: 系统级开关被外部改回且无法恢复，电池与合盖防睡眠已失效"))
                 }
                 systemOn = false
+                // 必须同时改写状态文件。它是 `status`、菜单栏、App 巡检判断层级的
+                // **唯一**依据：只翻内存里的标志，外面读到的仍是启动那一刻的
+                // 「system|…|1」，于是三方一起说「合盖不睡已开启」，而实际挡不住合盖。
+                // 改完之后 App 的巡检会在下一轮把它重建成系统级（或按退避重试）。
+                writeState(level: "caffeinate", systemOn: false)
             }
         }
         RunLoop.main.add(watch, forMode: .common)

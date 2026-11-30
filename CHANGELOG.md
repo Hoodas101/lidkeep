@@ -10,6 +10,25 @@ changed).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A daemon that dropped to `caffeinate` level is no longer reported as "lid
+  closed won't sleep".** The system-level switch (`pmset disablesleep`) can be
+  turned back by another tool; the daemon notices within ten seconds, but it
+  only flipped an in-memory flag. `nosleep.state` — the single source every
+  reader consults, including `status`, the menu and the app's patrol — kept
+  saying `system|...|1`. The menu said "on", the lid closed, the Mac slept, and
+  nothing in the log looked wrong. The daemon now rewrites the state file
+  through one function every time the level changes.
+
+- **The app rebuilds a daemon that is running at the wrong level.**
+  `reconcileLidDaemon` returned as soon as a pid existed, so a daemon left
+  behind by a manual `lidkeep nosleep on` — the documented "AC power only"
+  mode — satisfied the plan forever, and only relaunching the app rebuilt it.
+  It now reads the recorded level and, when it is definitely not `system`,
+  stops that daemon and starts a fresh system-level one. Unreadable state is
+  left alone: one failed read must not kill a healthy daemon.
+
 ## [2.2.8] - 2026-10-26
 
 ### Changed

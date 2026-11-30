@@ -1496,6 +1496,73 @@ PYEOF
     || bad "smoke 只还原文件、不还原守护进程（跑完测试合盖保护是关着的）" \
         "位图=${r48}（期望 111：有 pid 快照/只在跑前有守护时拉起/拉起用 --system）"
 
+# 49) 守护降级时必须**改写状态文件**。
+#
+#     状态文件是 `status`、菜单栏、App 巡检判断层级的**唯一**依据。守护在 10 秒复检里
+#     发现系统级开关被外部改回、自己把内存里的 systemOn 翻成 false，却只翻内存 ——
+#     于是外面读到的仍是启动那一刻的「system|…|1」，三方一致地说「合盖不睡已开启」，
+#     而实际挡不住合盖。实测形态：`pmset disablesleep` 被别的工具改回后，菜单照旧显示
+#     「开」，合上盖子就睡，日志里一行异常都没有。
+#
+#     第一条同时钉住「唯一写入口」：启动时那处写盘若绕过 writeState 直接写字面量，
+#     降级分支与启动分支就会各写一份，改一处漏一处是这类缺陷的复发形态。
+r49=$(py - "Sources/CLI/main.swift" <<'PYEOF'
+import sys
+s = open(sys.argv[1]).read()
+print("".join("1" if f else "0" for f in (
+    'func writeState(level: String, systemOn: Bool) {' in s,
+    'writeState(level: level, systemOn: systemOn)' in s,
+    'writeState(level: "caffeinate", systemOn: false)' in s)))
+PYEOF
+)
+[ "$r49" = "111" ] \
+    && ok "守护降级时改写状态文件（status / 菜单 / 巡检不会一起说谎）" \
+    || bad "守护降级只翻内存标志、不写状态文件（菜单说开着、合盖照样睡）" \
+        "位图=${r49}（期望 111：有唯一写入口/启动时走它/降级时也走它）"
+
+# 50) App 巡检必须把「进程在跑、但只到 caffeinate 级」当成**不满足**。
+#
+#     进程级 caffeinate 挡不住合盖睡眠。旧写法 `if running { return true }` 只要看见
+#     进程在就收工，于是这种守护一直挂着，直到用户重启 App 才被启动路径修好 ——
+#     中间那段时间菜单写着「开」、合上就睡。
+#
+#     判据是**顺序**而不是「有没有这几个词」：读到「明确非 system」之后才能停掉它，
+#     而 `return true` 一个都不许出现在这个判据之前。三条缺一不可 ——
+#     只查关键词的话，把判断挪到提前返回之后照样成立（本项目踩过这类假绿灯）。
+#
+#     第三条为什么不用「k 之后第一个 return true 必须在 setLidAwake 之后」：那个
+#     `return true` 会命中函数下方 `guard running else { return true }`，于是
+#     「把 `if running { return true }` 塞回判据之前」这种变异照样绿（实测放过）。
+#     改成「判据之前的这段里不许出现 return true」才真正锁住「提前返回只在 else 侧」。
+#
+#     第二条同理不能用「函数里有没有 setLidAwake(false」：按方案停止的分支（函数末尾）
+#     也调它，删掉判据里那一行照样绿（实测放过）。必须锁「判据之后**第一个**调用就是停」——
+#     这恰好也是运行语义：`nosleep on --system` 见到已有守护会直接短路，先拉后停等于没修。
+r50=$(py - "Sources/Bar/main.swift" <<'PYEOF'
+import sys
+s = open(sys.argv[1]).read()
+i = s.index("func reconcileLidDaemon(")
+# 只取这一个函数体：全文里还有别的 return true / setLidAwake 调用，锚到全文就失去意义。
+j = s.find("\n    func ", i)
+body = s[i:] if j < 0 else s[i:j]
+RUN = 'let running = lidDaemonPid() != nil'
+CHK = 'if let info = nosleepInfoStatus(), info.level != "system" {'
+STOP = "setLidAwake(false"
+r = body.find(RUN)
+k = body.find(CHK)
+nxt = body.find("setLidAwake(", k) if k >= 0 else -1
+early = body[r:k] if (r >= 0 and k > r) else "return true"   # 取不到区段就按「有提前返回」判红
+print("".join("1" if f else "0" for f in (
+    k >= 0,
+    nxt >= 0 and body[nxt:nxt + len(STOP)] == STOP,
+    r >= 0 and k > r and "return true" not in early)))
+PYEOF
+)
+[ "$r50" = "111" ] \
+    && ok "App 巡检不把 caffeinate 级守护当成「合盖不睡已生效」" \
+    || bad "App 巡检见进程在就收工（合盖守护停在 caffeinate 级时永远不修）" \
+        "位图=${r50}（期望 111：有层级判据/判据后停守护/提前返回只在 else 侧）"
+
 # ---------------------------------------------------------------
 printf '\n================================\n'
 printf '通过 %d / 失败 %d\n' "$pass" "$fail"
