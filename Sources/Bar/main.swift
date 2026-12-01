@@ -913,9 +913,6 @@ final class ScreenController {
         return L("正在重试")
     }
 
-    // MARK: 状态
-    var isBlacked: Bool { fm.fileExists(atPath: stateFile) }
-
     /// 记录、通知并回传拒绝原因（CLI 从 rejectFile 读到后会给用户明确提示）
     private func reject(_ m: String) -> Bool {
         blog("bar: \(m)")
