@@ -197,6 +197,7 @@ uninstall:
 dev-tools:
 	@mkdir -p build/dev-tools
 	@for f in dev-tools/*.swift; do \
+		[ -f "$$f" ] || continue; \
 		$(CC) -O -target arm64-apple-macosx13.0 $$f -o build/dev-tools/$$(basename $${f%.swift}); \
 	done
 	@# caff-args 必须带上 Ownership.swift —— 它复用那里的 procCommandLine /
