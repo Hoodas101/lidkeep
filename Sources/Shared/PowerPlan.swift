@@ -40,18 +40,26 @@ struct PowerPlan: Codable {
     var displayOn: Bool = false          // 保持屏幕常亮（阻止显示器自动睡眠）
     var lid: LidAction = .sleep          // 合盖时做什么
 
-    /// 逐字段容错解析：任何一个字段缺失或损坏都退回默认值，
+    /// 逐字段容错解析：任何一个字段缺失或**类型不对**都只退回该字段的默认值，
     /// 绝不让整个 config.json 解析失败（那样会连带热键、电量下限一起被重置）。
+    ///
+    /// 三个字段都必须用 `try?` 而不是 `try`：`decodeIfPresent` 只在**键缺失**时返回 nil，
+    /// 类型不匹配（`"displayOn": 1`）会 throw。用 `try` 的话，一个字段写错类型就让整个
+    /// PowerPlan 解码失败，上层 `try?` 于是把**整组方案**换成默认值 —— 用户设的
+    /// 「保持唤醒」会因为旁边的 `displayOn` 写成了数字而一起消失，而且没有任何提示。
+    /// 锁住这条的是 `dev-tools/proptest`：反例 `{"keepAwake":true,"displayOn":1}`
+    /// 必须解出 keepAwake=true。
     init(keepAwake: Bool = false, displayOn: Bool = false, lid: LidAction = .sleep) {
         self.keepAwake = keepAwake; self.displayOn = displayOn; self.lid = lid
     }
     enum PlanKeys: String, CodingKey { case keepAwake, displayOn, lid }
     init(from decoder: Decoder) throws {
+        // container 仍用 try：整个值是字符串/数组时无从逐字段恢复，退回默认是对的。
         let c = try decoder.container(keyedBy: PlanKeys.self)
-        keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? false
-        displayOn = try c.decodeIfPresent(Bool.self, forKey: .displayOn) ?? false
+        keepAwake = (try? c.decodeIfPresent(Bool.self, forKey: .keepAwake)) ?? false
+        displayOn = (try? c.decodeIfPresent(Bool.self, forKey: .displayOn)) ?? false
         // rawValue 非法时退回 .sleep，而不是抛错带崩整份配置
-        lid = LidAction(rawValue: (try c.decodeIfPresent(String.self, forKey: .lid)) ?? "") ?? .sleep
+        lid = LidAction(rawValue: (try? c.decodeIfPresent(String.self, forKey: .lid)) ?? "") ?? .sleep
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: PlanKeys.self)

@@ -10,7 +10,40 @@ changed).
 
 ## [Unreleased]
 
+### Added
+
+- **Property tests for the invariants the point tests cannot reach.**
+  `make proptest` (and therefore `make test`) now runs 11 properties over the
+  input space instead of over hand-picked samples: `sanitizeTimeout` idempotence
+  and range, `timeoutText` never producing an unparsable string, `parseTimeoutArg`
+  agreeing with `sanitizeTimeout`, `sanitizeLidTimeout` mapping non-finite to
+  zero, `Config` encoding being a fixed point, arbitrary dirty JSON never
+  yielding an out-of-range timeout, per-field resilience in `PowerPlan`, and
+  `batteryReleasesAntiSleep` being true for exactly one action.
+
+  The framework is ~100 lines in `dev-tools/proptest/main.swift` — a seeded
+  RNG, shrinking, and a summary — because the project does not take third-party
+  dependencies and this needs no more than that. The seed is fixed, so a failure
+  is reproducible; failures shrink to a minimal counterexample before printing.
+
+  The same file also contains a small model checker: it enumerates every
+  operation sequence up to length 6 over the nosleep state machine (daemon
+  level × recorded level × `pmset` switch) and asserts that the state file
+  never disagrees with the daemon. Run against the pre-fix behaviour it
+  reproduces the B1 path exactly (`startSystem → externalPmsetOff →
+  daemonRecheck`); against   the current code it holds on all 19,531 paths.
+
 ### Fixed
+
+- **One mistyped field in a power plan no longer discards the whole plan.**
+  `PowerPlan` documents per-field resilience, but `decodeIfPresent` only returns
+  nil when a key is *missing* — a type mismatch throws. So
+  `{"planAC":{"keepAwake":true,"displayOn":1}}` failed the whole `PowerPlan`
+  decode, and the `try?` above it replaced both plans with defaults: the user's
+  "keep awake" disappeared because the field beside it was written as a number,
+  with no notification. All three fields now decode through `try?`, so a broken
+  field costs only that field. Found by the property test above, which is
+  exactly the class of defect point tests miss.
 
 - **A daemon that dropped to `caffeinate` level is no longer reported as "lid
   closed won't sleep".** The system-level switch (`pmset disablesleep`) can be

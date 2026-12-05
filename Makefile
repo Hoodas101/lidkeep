@@ -78,10 +78,24 @@ icon:
 # regress.sh 只读、不碰屏幕、几秒跑完，所以串在这里而不是留一个没人记得跑的
 # 目标：那些断言是「这批修复会不会被后人改回去」的唯一守卫，写成孤儿
 # 目标就等于没写。单跑用 `make regress`。
-test: cli dev-tools
+test: cli dev-tools proptest
 	@python3 dev-tools/check-l10n.py .
 	@./dev-tools/regress.sh
 	@./dev-tools/smoke.sh
+
+# 属性测试：在**输入全域**上检查核心不变式，与 regress/smoke 的「点断言」互补。
+# 分工见 dev-tools/proptest/main.swift 开头。种子固定，失败可复现。
+#
+# 数据目录必须指向临时目录：框架本身只做纯逻辑断言，但 Shared 的顶层代码会
+# 建目录、读配置，指错地方就会碰用户那份。
+proptest:
+	@mkdir -p build
+	$(CC) -O -target arm64-apple-macosx13.0 $(SHARED) dev-tools/proptest/main.swift -o build/proptest
+	@d=$$(mktemp -d) || exit 1; \
+	[ -n "$$d" ] || exit 1; \
+	LIDKEEP_DATA_DIR="$$d" ./build/proptest; rc=$$?; \
+	rm -rf "$$d"; \
+	exit $$rc
 
 # 源码结构断言（regress.sh，条数由脚本自己打印，不在此处写死）。
 # 改完源码想快速自查时单跑这个。
