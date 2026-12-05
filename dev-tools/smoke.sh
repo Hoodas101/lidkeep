@@ -101,15 +101,9 @@ cp "$REAL_RT" /tmp/bs_runtime_user_backup.json 2>/dev/null || true
 # 属于哪个数据目录，所以 `LIDKEEP_DATA_DIR` 隔离不了它。跑完 runtime.json 仍写着
 # lidAwake=true，守护进程却已经没了：菜单说「合盖不睡：开」，合上盖子照样睡。
 #
-# 快照只记「跑前有没有守护」。层级不在这里记：还原时一律请求系统级（见 cleanup），
-# 因为进程级 caffeinate 挡不住合盖睡眠，照着一个已经降级的状态还原，等于把
-# 「看起来开着、合上就睡」当成基准固化下来。
-PRE_LID_PID="$(cat "$SUP_DIR/nosleep.pid" 2>/dev/null || true)"
-# pid 文件残留但进程已死（上一轮崩在清理之前）不算「跑前有守护」，否则会凭空拉起一个
-# —— 那等于替用户打开合盖不睡，比不还原更糟。
-if [ -n "$PRE_LID_PID" ] && ! kill -0 "$PRE_LID_PID" 2>/dev/null; then
-    PRE_LID_PID=""
-fi
+# 不记「跑前快照」。还原的判据是**用户配置的意图**（runtime.json 的 lidAwake），
+# 理由见 cleanup 里的注释：快照在「测试期间守护被 App 停掉」时会是空的，
+# 于是还原静默跳过 —— 用户配置写着合盖不睡，却一个守护都没有。
 
 # 清场 + 兜底还原。
 # 电量模拟钩子是**上一轮被中断的测试**最可能的残留：留着它，常驻 App 会以为电量只剩
@@ -144,14 +138,26 @@ cleanup() {
         rm -f "$tmp_rt" 2>/dev/null || true
     fi
 
-    # 运行态还原 —— 必须是**最后一步**：先把配置放回原样，守护才会按用户原本的方案启动。
-    # 判据只看「跑前有、现在没有」：跑前就没有守护的话不能凭空拉起一个，那等于替用户
-    # 打开了合盖不睡，比不还原更糟。
-    if [ -n "${PRE_LID_PID:-}" ]; then
+    # 运行态还原 —— 必须是**最后一步**：先把配置与 runtime 放回原样，守护才会按
+    # 用户原本的方案启动。
+    #
+    # 判据是**用户配置的意图**（runtime.json 的 lidAwake），不是「跑前快照」。
+    # 快照法有结构性盲区：测试期间 App 自己也按配置对齐，它可能把守护停掉再拉起；
+    # 若它恰好停在两次测试之间，下一轮的快照就是「跑前没有」，于是这里什么都不做
+    # —— 用户配置写着「合盖不睡」，却一个守护都没有，而且没有任何输出。
+    # 实测（2026-12-05）：一次 make test 之后用户丢了 10 分钟合盖保护，因为 App 在
+    # 测试期间拉起失败进了 10 分钟退避，而快照恰好是空的。
+    #
+    # lidAwake=false 时仍然**不**凭空拉起 —— 那等于替用户打开合盖不睡，比不还原更糟。
+    # 层级也要一起判：进程级 caffeinate 挡不住合盖睡眠，照着降级状态「已还原」等于
+    # 把「看起来开着、合上就睡」当成基准固化下来。
+    want_lid="$(plutil -extract lidAwake raw "$REAL_RT" 2>/dev/null || echo false)"
+    if [ "$want_lid" = "true" ]; then
         cur_pid="$(cat "$REAL_PID" 2>/dev/null || true)"
-        if [ -z "$cur_pid" ] || ! kill -0 "$cur_pid" 2>/dev/null; then
+        cur_level="$(cut -d'|' -f1 "$SUP_DIR/nosleep.state" 2>/dev/null || true)"
+        if [ -z "$cur_pid" ] || ! kill -0 "$cur_pid" 2>/dev/null || [ "$cur_level" != "system" ]; then
             echo
-            echo "  ↻ 跑前有合盖守护（pid=${PRE_LID_PID}），正在按原方案拉回…"
+            echo "  ↻ 方案要求合盖不睡，正在按系统级拉回守护…"
             # **一律按系统级还原。** 不带 --system 起的是进程级 caffeinate，而进程级
             # 挡不住合盖睡眠：照着降级状态还原，等于把「看起来开着、合上就睡」固化下来，
             # 而且不报错 —— 比不还原更危险。

@@ -83,6 +83,21 @@ changed).
   learn why was to read the log. It now says the helper is unavailable, which
   is true in both cases.
 
+- **`make test` no longer leaves the lid daemon stopped.** Cleanup restored the
+  daemon only if a snapshot taken at startup said it had been running. That
+  snapshot has a structural blind spot: the app reconciles the daemon against
+  the config while the tests run, so the daemon may be stopped at snapshot time
+  and the snapshot is empty — the config still says "lid closed won't sleep",
+  there is no daemon, and nothing is printed. Observed on 2026-12-05: one run
+  cost ten minutes of lid protection, because the app had entered its ten-minute
+  backoff after a failed rebuild and the next run's snapshot was therefore
+  empty. The criterion is now the user's intent — `runtime.json`'s `lidAwake` —
+  which is what the daemon is supposed to follow. `lidAwake=false` still starts
+  nothing: turning on lid-closed keep-awake on the user's behalf would be worse
+  than not restoring. The level is checked as well, since a caffeinate-level
+  daemon cannot block lid-close sleep and calling it "restored" would freeze a
+  fake into place.
+
 ## [2.2.8] - 2026-10-26
 
 ### Changed
