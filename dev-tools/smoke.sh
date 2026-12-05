@@ -48,6 +48,35 @@ pass=0; fail=0; skip=0
 # 半途中断时也能被收走，不会留一个 60 秒的 sleep 挂在系统里。
 DECOY_PIDS=""
 
+# 等待条件成立，最多 $1 秒（0.1 秒粒度）；成立返回 0，超时返回 1。
+#
+# 用来替换「等某个可观测条件」的固定 sleep。固定等待两头都不对：条件通常 0.3 秒内
+# 就成立，剩下的时间是白等；慢机器上又可能不够，于是测试变成偶发红。
+# 轮询把「等多久」交给事实而不是常量。
+#
+# **不要**拿它替换「等物理时间流逝」的等待（例如「serious 级别 40 秒不放手」那种
+# 反向断言）：那类断言的语义就是「观察足够长的时间且什么都没发生」，提前返回
+# 等于把断言变成空转。
+wait_secs() {
+    _secs="$1"; shift
+    _i=0
+    _tries=$(( _secs * 10 ))
+    while [ "$_i" -lt "$_tries" ]; do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.1
+        _i=$(( _i + 1 ))
+    done
+    return 1
+}
+
+# 守护确实已经不在了（pid 文件被删，或文件里的 pid 已死）。
+# 与 daemon_alive 互为反面；单独写一份是因为 daemon_alive 定义在【11】附近，
+# 而【4】就要用到反面的判据。
+nosleep_gone() {
+    [ -f "$SUP_DIR/nosleep.pid" ] || return 0
+    ! kill -0 "$(cat "$SUP_DIR/nosleep.pid" 2>/dev/null)" 2>/dev/null
+}
+
 # 这份 config.json 是用户真实在用的。测试会改方案、改电量下限，跑完必须原样放回去
 # —— 否则「跑一次 make test，自己的设置就没了」，真实踩过，用户只会觉得莫名其妙。
 #
@@ -397,7 +426,8 @@ if [ "$has_service" -eq 1 ]; then
     skip_ "低电量拒绝防睡眠" "常驻 App 会巡检拉回合盖守护，nosleep on 见守护在跑会直接 exit 0"
 else
     "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
-    sleep 1
+    # 等守护真的退出。原先是 sleep 1：快机器白等，慢机器上又不够。
+    wait_secs 5 nosleep_gone
     LK_SIMULATE_BATTERY="10,batt,discharging" "$B" nosleep on >/dev/null 2>&1
     [ $? -ne 0 ] && ok "低电量时拒绝开启防睡眠" || bad "低电量未拒绝防睡眠"
 fi
@@ -766,7 +796,7 @@ else
     printf '80,batt,discharging' > "$SUP_DIR/_sim-battery"
     "$B" config --battery 20 >/dev/null 2>&1
     "$B" nosleep on --system >/dev/null 2>&1
-    sleep 2
+    wait_secs 6 daemon_alive
     if daemon_alive; then
         ok "模拟 80% 时守护正常启动"
         printf '10,batt,discharging' > "$SUP_DIR/_sim-battery"
@@ -798,19 +828,23 @@ daemon_pids() {
         ps -o command= -p "$p" 2>/dev/null | grep -q "lidkeep" && echo "$p"
     done
 }
+
+# 至少有一个守护进程在（**不依赖 pid 文件** —— 【12】会故意把它删掉）。
+# 用于替换「起一个守护然后 sleep N」里的固定等待。
+daemons_present() { [ -n "$(daemon_pids)" ]; }
 "$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1
-"$B" nosleep on --system >/dev/null 2>&1; sleep 2
+"$B" nosleep on --system >/dev/null 2>&1; wait_secs 6 daemons_present
 # 精确复现历史故障的前置条件：守护活着，但 pid 文件丢了
 # （后启动的守护覆盖它、或手滑删掉，都会造成这个状态）
 rm -f "$SUP_DIR/nosleep.pid"
-"$B" nosleep on --system >/dev/null 2>&1; sleep 3
+"$B" nosleep on --system >/dev/null 2>&1; wait_secs 6 daemons_present
 n=$(daemon_pids | wc -l | tr -d ' ')
 [ "$n" = "1" ] && ok "pid 文件丢失后再启动，仍只保留 1 个守护" \
                || bad "pid 文件丢失后出现了 $n 个守护（pid 文件之外的会永久泄漏防睡眠）"
 # 再做一个孤儿（pid 文件又删掉），验证 off 能把它一起收走
 rm -f "$SUP_DIR/nosleep.pid"
-"$B" nosleep on --system >/dev/null 2>&1; sleep 3
-"$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1; sleep 1
+"$B" nosleep on --system >/dev/null 2>&1; wait_secs 6 daemons_present
+"$B" nosleep off --no-touch-plan --no-persist >/dev/null 2>&1; wait_secs 5 nosleep_gone
 n=$(daemon_pids | wc -l | tr -d ' ')
 [ "$n" = "0" ] && ok "nosleep off 把 pid 文件之外的守护也收干净" \
                || bad "off 之后仍残留 $n 个守护（系统会一直不睡）"

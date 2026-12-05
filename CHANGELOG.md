@@ -33,6 +33,20 @@ changed).
   reproduces the B1 path exactly (`startSystem → externalPmsetOff →
   daemonRecheck`); against   the current code it holds on all 19,531 paths.
 
+### Changed
+
+- **`smoke.sh` waits for conditions instead of sleeping.** Six fixed waits
+  around starting and stopping the daemon (`sleep 1` / `sleep 2` / `sleep 3`)
+  became `wait_secs <limit> <condition>`: poll every 100 ms until the condition
+  holds, give up at the limit. The constants were wrong in both directions — the
+  condition usually held within 0.3 s, so most of the wait was wasted, and on a
+  slower machine the same constant could be too short. The default run went from
+  28.5 s to 17.4 s with the same 57 assertions passing.
+
+  Deliberately **not** converted: waits whose meaning is "observe for N seconds
+  and confirm nothing happened" (the thermal guard's "serious does not release
+  for 40 s"). Returning early there would turn the assertion into a no-op.
+
 ### Fixed
 
 - **One mistyped field in a power plan no longer discards the whole plan.**
