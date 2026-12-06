@@ -10,6 +10,8 @@ changed).
 
 ## [Unreleased]
 
+## [2.2.9] - 2026-12-07
+
 ### Added
 
 - **Property tests for the invariants the point tests cannot reach.**
@@ -31,7 +33,7 @@ changed).
   level × recorded level × `pmset` switch) and asserts that the state file
   never disagrees with the daemon. Run against the pre-fix behaviour it
   reproduces the B1 path exactly (`startSystem → externalPmsetOff →
-  daemonRecheck`); against   the current code it holds on all 19,531 paths.
+  daemonRecheck`); against the current code it holds on all 19,531 paths.
 
 ### Changed
 
@@ -1002,7 +1004,8 @@ changed).
 ## [1.1.0] - 2026-09-08
 - Initial release: blank the display while keeping the Mac awake.
 
-[Unreleased]: ../../compare/v2.2.8...HEAD
+[Unreleased]: ../../compare/v2.2.9...HEAD
+[2.2.9]: ../../compare/v2.2.8...v2.2.9
 [2.2.8]: ../../compare/v2.2.7...v2.2.8
 [2.2.7]: ../../compare/v2.2.6...v2.2.7
 [2.2.6]: ../../compare/v2.2.5...v2.2.6
