@@ -4,9 +4,7 @@
 
 **Turn the display off. Keep the machine running.**
 
-The screen goes dark and the system keeps working. Remote desktop stays connected; downloads and builds keep going. To get the picture back, hit the hotkey or run one command over SSH.
-
-That is not the same thing as display sleep. LidKeep cuts the backlight only; the display itself never sleeps, so a remote viewer still sees the real picture.
+LidKeep cuts the built-in backlight without putting the display to sleep. Your screen goes completely black to save power, while remote desktop (ToDesk / VNC) keeps real frames and downloads, builds, and SSH sessions continue uninterrupted.
 
 [![Release](https://img.shields.io/github/v/release/Hoodas101/lidkeep)](../../releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-13%2B-blue)](#requirements)
@@ -19,95 +17,88 @@ That is not the same thing as display sleep. LidKeep cuts the backlight only; th
 curl -fsSL https://raw.githubusercontent.com/Hoodas101/lidkeep/main/install-remote.sh | bash
 
 lidkeep off      # screen goes black, system keeps running
-lidkeep on       # display restored (also works over SSH)
+lidkeep on       # display restored (works over SSH too)
 ```
 
-> **Local and offline.** No account, no telemetry, and nothing leaves your machine except an optional daily update check that reads one public version number. MIT licensed, no third-party dependencies, CI builds on every push.
+> **Local and offline.** No account, no telemetry, zero third-party dependencies, MIT licensed. The only optional network request is a daily check for the latest release version.
 
-## Sound familiar?
+---
 
-macOS ties two things together: turning the display off, and putting the system to sleep. Most of the time you only want one of them.
+## Why LidKeep?
 
-| You want to… | What macOS does instead |
-|---|---|
-| Blank the screen while you're away | Remote desktop connects to a black frame |
-| Work closed-lid (bag, server, second desk) | It sleeps with the lid; block that and the built-in panel stays lit all day |
-| Brute-force it with `caffeinate` | The screen glows all night: power drain, burn-in risk, and whatever is on it stays visible |
+macOS ties "display off" and "system sleep" together—so turning off your screen breaks remote desktop, and keeping the machine awake leaves the panel glowing all night.
 
-## How it compares
-
-| | Screen off | Remote frames | Machine keeps working | Works closed-lid | Permissions |
+| | Screen off | Remote frames | Machine runs | Closed-lid | Permissions |
 |---|:--:|:--:|:--:|:--:|---|
-| macOS display sleep | ✅ | ❌ lost | ❌ sleeps | — | none |
-| `pmset displaysleepnow` | ✅ | ❌ lost | ❌ sleeps | — | none |
-| Screensaver / lock screen | ❌ still lit | ✅ | ⚠️ sleeps eventually | — | none |
-| `caffeinate` | ❌ stays lit | ✅ | ✅ | ❌ AC power only | none |
-| Third-party keep-awake apps | ❌ stays lit | ✅ | ✅ | partial | some need grants |
-| **LidKeep** | ✅ | ✅ | ✅ | ✅ | **hotkey needs none** (lid mode needs a one-time helper) |
+| macOS display sleep / `pmset` | ✅ | ❌ lost | ❌ sleeps | — | None |
+| Screensaver / lock screen | ❌ lit | ✅ | ⚠️ sleeps eventually | — | None |
+| `caffeinate` | ❌ lit | ✅ | ✅ | ❌ AC only | None |
+| Third-party keep-awake apps | ❌ lit | ✅ | ✅ | Partial | Often required |
+| **LidKeep** | ✅ | ✅ | ✅ | ✅ | **None for hotkey** (one-time helper for lid mode) |
 
-**The difference comes down to one design decision.** LidKeep cuts the backlight and never puts the display to sleep, so the framebuffer keeps rendering.
+---
 
-## Using it
+## How to Use
 
-Day to day you only touch two of them; the rest live in **Settings…** and the bottom of the menu.
+### Menu bar & hotkey
+- **Turn Display Off (`⌃⌥⌘B`)**: Cuts the backlight immediately while keeping the Mac awake.
+- **Status: … ▸**: Shows live status and lets you configure the active power plan.
 
-| Menu item | What it does |
-|---|---|
-| **Turn Display Off** | Cuts the backlight outright, so the screen goes fully black, and the machine keeps running. Click it, or press ⌃⌥⌘B |
-| **Status: … ▸** | Everything else. The title *is* the current status; open it to configure the power source in use |
+### Power plans (AC vs. Battery)
+Plugged-in and battery plans are stored separately and switch automatically within seconds of unplugging. Each plan has three independent switches:
+1. **Stay awake after display sleeps**
+2. **Keep display on**
+3. **When the lid closes** (e.g., keep awake for downloads/builds)
 
-**Power plans work like Windows "Power Options."** Plugged-in and on-battery settings are stored separately, and they swap within seconds of unplugging. Each plan has three switches that don't conflict: *stay awake after the display sleeps*, *keep the display on*, *when the lid closes*. If a switch can't take effect (helper missing, battery low, machine hot) its own row is marked **not active** and says why, the parent row carries a `⚠`, and the app starts it as soon as conditions allow. Full detail in [docs/DETAILS.md](docs/DETAILS.md#usage).
+If any switch cannot activate (missing helper, low battery, or high temperature), it shows **not active** with the exact reason and resumes automatically once conditions recover.
 
-- **Remote host** (ToDesk / VNC / SSH). Run `lidkeep off` and leave it. If you forget to restore, the 12-hour fallback brings the display back.
-- **Closed in a bag.** Set **When the lid closes ▸ Keep awake**. The panel goes dark; downloads and builds continue. Give it a deadline (**Settings ▸ General**) so it can't hold the machine awake indefinitely, and a command to run on each transition — stop the local model server when the lid shuts, bring it back when the lid opens. Leaving it running with the lid shut is how a laptop cooks itself in a bag.
-- **Stepping away.** Hit the hotkey. ⚠️ Blanking is not locking; press ⌃⌘Q first.
-
-```bash
-lidkeep off / on / status      # black out · restore · inspect (all work over SSH)
-lidkeep doctor / plan          # self-check · which power plan is active
-lidkeep nosleep setup          # privileged helper + anti-sleep in one command
-```
-
-## Install
-
-The one-liner above fetches the latest release, verifies `SHA256SUMS`, installs the app and CLI, clears the quarantine flag, and launches it. Drop the `| bash` to read it first. You can also grab `LidKeep-<version>.pkg` or `.dmg` from [Releases](../../releases/latest), or run `brew install --cask hoodas101/tap/lidkeep`.
-
-**One manual step.** Releases are signed ad-hoc, not notarized, because there is no paid Apple Developer certificate behind this project. Gatekeeper will reject a downloaded copy until you clear the flag:
+### Common setups
+- **Remote host (ToDesk / VNC / SSH)**: Run `lidkeep off` and walk away. A 12-hour safety fallback automatically restores the screen if you forget.
+- **Closed-lid work**: Enable **When the lid closes ▸ Keep awake**, set a safety deadline in **Settings ▸ General**, and optionally run hook commands (e.g., stop heavy local models on lid close, restart on open) to prevent overheating in a bag.
+- **Stepping away**: Press `⌃⌘Q` to lock first—blanking the screen does not lock macOS.
 
 ```bash
-xattr -dr com.apple.quarantine /Applications/LidKeep.app
+lidkeep off / on / status      # black out · restore · inspect (SSH-friendly)
+lidkeep doctor / plan          # self-check · active power plan
+lidkeep nosleep setup          # install privileged helper + enable anti-sleep
 ```
 
-## Uninstall
+---
 
-Quit LidKeep, then remove the app, the CLI and the login item:
+## Install & Uninstall
+
+- **One-liner (recommended)**: The `curl` command above downloads the latest release, verifies `SHA256SUMS`, installs the app + CLI, clears quarantine, and launches LidKeep.
+- **Homebrew**: `brew install --cask hoodas101/tap/lidkeep`
+- **Manual**: Download `.pkg` or `.dmg` from [Releases](../../releases/latest).
+
+> **First-launch note for Homebrew / manual downloads**: Releases are ad-hoc signed (not Apple-notarized). Run this once if Gatekeeper blocks the app:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/LidKeep.app
+> ```
+
+**Uninstall** (quit LidKeep first, or run `./uninstall.sh` from a clone):
 
 ```bash
 rm -rf /Applications/LidKeep.app
 rm -f /opt/homebrew/bin/lidkeep /usr/local/bin/lidkeep ~/.local/bin/lidkeep
 rm -f ~/Library/LaunchAgents/com.lidkeep.*.plist
-rm -rf ~/Library/Application\ Support/LidKeep   # optional: also drops your hotkey and power plans
+rm -rf ~/Library/Application\ Support/LidKeep   # optional: remove saved settings
 ```
 
-From a clone, `./uninstall.sh` covers the first three. The menu's **Uninstall Privileged Helper** removes the helper only, not the app.
+---
 
-## Requirements
+## Requirements & Docs
 
-macOS 13 Ventura or later (universal binary: Apple Silicon + Intel), plus a built-in display to black out. External monitors generally don't expose software brightness.
-
-## Docs
-
-**[DETAILS.md](docs/DETAILS.md)** has every command, the anti-sleep and privileged helper, how it works, thermal protection and the FAQ. Two companion docs are **Chinese only** for now: **[CONFIG.md](docs/CONFIG.md)** documents every config field, and **[COOKBOOK.md](docs/COOKBOOK.md)** has ready-made recipes; the [中文 README](README.zh-CN.md) links to the same pair.
+- **Requirements**: macOS 13 Ventura or later (Apple Silicon + Intel) with a built-in display (external monitors typically do not expose software backlight control).
+- **Documentation**: [DETAILS.md](docs/DETAILS.md) (full CLI, helper, thermal protection, FAQ) · [CONFIG.md](docs/CONFIG.md) (中文) · [COOKBOOK.md](docs/COOKBOOK.md) (中文)
 
 ## Support
 
-LidKeep is built and maintained by one person. Every issue gets read, and most fixes ship within a few days.
-
-[Star the repo](../../stargazers) · [Discussions](../../discussions) · [GitHub Sponsors](https://github.com/sponsors/Hoodas101)
+Built and maintained by one developer. [Star the repo](../../stargazers) · [Discussions](../../discussions) · [GitHub Sponsors](https://github.com/sponsors/Hoodas101)
 
 <p align="center">
-  <img src="docs/donate-wechat.png" alt="WeChat Pay" width="220">&nbsp;&nbsp;
-  <img src="docs/donate-alipay.jpg" alt="Alipay" width="220">
+  <img src="docs/donate-wechat.png" alt="WeChat Pay" width="200">&nbsp;&nbsp;
+  <img src="docs/donate-alipay.jpg" alt="Alipay" width="200">
 </p>
 
 ## License
