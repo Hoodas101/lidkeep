@@ -1,13 +1,12 @@
 <p align="center">
-  <img src="docs/icon.png" width="88" alt="LidKeep app icon">
+  <img src="docs/social-preview.png" alt="LidKeep — Turn your Mac's display off. Keep everything running." width="100%">
 </p>
 
-<h1 align="center">LidKeep</h1>
-
-<p align="center">
-  <strong>Turn your Mac's display off. Keep the machine running.</strong><br>
-  Cuts the built-in backlight without sleeping the display — zero screen glow, live remote desktop frames, uninterrupted builds, downloads, and SSH.
-</p>
+<h3 align="center">
+  <a href="../../releases/latest">⬇️ Download for macOS (.pkg / .dmg)</a> &nbsp;·&nbsp;
+  <a href="#install-in-10-seconds">Homebrew &amp; CLI</a> &nbsp;·&nbsp;
+  <a href="README.zh-CN.md">简体中文</a>
+</h3>
 
 <p align="center">
   <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/Hoodas101/lidkeep" alt="Release"></a>
@@ -17,79 +16,115 @@
 </p>
 
 <p align="center">
-  <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="docs/DETAILS.md">Docs</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a>
+  <strong>Turn off your MacBook's screen in one shortcut — without sleeping the display or breaking remote desktop.</strong><br>
+  Zero backlight glow · Real 60fps remote frames · Closed-lid keep-awake · 100% free, offline, native Swift.
 </p>
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Hoodas101/lidkeep/main/install-remote.sh | bash
+---
 
-lidkeep off      # cut backlight, keep system awake
-lidkeep on       # restore display (works over SSH too)
+## What LidKeep Solves
+
+macOS ties **screen off** and **system sleep** together. Sleep the display and ToDesk / VNC / RustDesk goes black; run `caffeinate` and your MacBook panel burns bright all night.
+
+**LidKeep cuts only the built-in backlight to 0.** Your screen goes completely dark to save power and privacy, while macOS—and every app, remote session, and background job—keeps running at full speed.
+
+### Built for 4 Everyday Mac Workflows
+
+- **Remote Desktop Without a Glowing Screen** — Using **ToDesk, VNC, RustDesk, Parsec, or Jump Desktop**? Hit `⌃⌥⌘B` (or run `lidkeep off` over SSH). The MacBook panel goes pitch-black while your remote viewer keeps live, real frames.
+- **Closed-Lid Home Server, Local AI & Overnight Downloads** — Close the lid and keep **Ollama / local LLMs, Xcode builds, Docker, or large downloads** running—guarded by automatic thermal protection, battery floor, and a 12-hour safety fallback.
+- **Clamshell & Dark-Room Focus** — Kill the distracting built-in screen glare when working on an external monitor or sleeping in the same room, without disconnecting displays or scrambling window layouts.
+- **SSH & Automation Ready** — Full CLI (`lidkeep off / on / status / doctor / plan`) plus **lid-close / lid-open shell hooks** (e.g., auto-pause heavy local models when you close the lid, resume when you open it).
+
+---
+
+## Install in 10 Seconds
+
+### Option 1: Direct Download (Recommended for Most Users)
+1. Download **`LidKeep-2.3.0.pkg`** (one-click installer for App + CLI) or **`LidKeep-2.3.0.dmg`** from [**Latest Release**](../../releases/latest).
+2. Double-click to install, then press **`⌃⌥⌘B`** anytime to black out or restore your screen.
+
+### Option 2: Homebrew
+```bash
+brew install --cask hoodas101/tap/lidkeep
 ```
 
-> **Native Swift · Offline by default.** Universal binary (Apple Silicon + Intel), zero third-party dependencies, no account, no telemetry, MIT licensed.
+### Option 3: One-Line Terminal Install (Auto-verifies SHA256 & Clears Quarantine)
+```bash
+curl -fsSL https://raw.githubusercontent.com/Hoodas101/lidkeep/main/install-remote.sh | bash
+```
+
+<details>
+<summary><strong>First-launch note for manual / Homebrew installs (macOS Gatekeeper)</strong></summary>
+
+LidKeep is open-source, ad-hoc signed, and not paid-notarized by Apple. If macOS Gatekeeper blocks the first launch:
+- **Terminal (fastest)**:
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/LidKeep.app
+  ```
+- **macOS 15+ GUI**: Open **System Settings → Privacy & Security** and click **Open Anyway**.
+
+*(Tip: If you used Option 3's one-line installer, this is already handled for you automatically.)*
+
+</details>
 
 ---
 
-## Why LidKeep?
+## Why LidKeep vs. Alternatives?
 
-macOS couples "display off" with "system sleep": sleeping the display kills remote desktop video, while `caffeinate` leaves the panel lit all night.
-
-| | Screen off | Live remote frames | Machine runs | Closed-lid | Permissions |
+| | Screen Pitch-Black | Live Remote Frames | Machine Keeps Running | Closed-Lid Mode | Setup / Permissions |
 |---|:--:|:--:|:--:|:--:|---|
-| macOS display sleep / `pmset` | ✅ | ❌ black | ❌ sleeps | — | None |
-| Screensaver / lock screen | ❌ lit | ✅ | ⚠️ sleeps eventually | — | None |
-| `caffeinate` | ❌ lit | ✅ | ✅ | ❌ AC only | None |
-| Third-party keep-awake apps | ❌ lit | ✅ | ✅ | Partial | Often required |
-| **LidKeep** | ✅ | ✅ | ✅ | ✅ | **None for hotkey** (one-time helper for lid mode) |
+| macOS Display Sleep / `pmset` | ✅ | ❌ Black screen | ❌ Sleeps | — | None |
+| Screensaver / Lock Screen | ❌ Backlight on | ✅ | ⚠️ Sleeps eventually | — | None |
+| `caffeinate` | ❌ Backlight on | ✅ | ✅ | ❌ AC only | None |
+| Other Keep-Awake Apps | ❌ Backlight on | ✅ | ✅ | Partial | Often required |
+| **LidKeep** | ✅ | ✅ | ✅ | ✅ | **Zero permissions for hotkey** *(one-time helper for lid mode)* |
 
 ---
 
-## Highlights
+## Key Features
 
-- **True blackout, live frames** — Drops built-in backlight to zero without display sleep; ToDesk, VNC, and RustDesk keep real frames while saving panel power.
-- **AC & Battery power plans** — Separate plans for plugged-in and battery that switch automatically, each with independent toggles for *stay awake after display sleep*, *keep display on*, and *closed-lid keep-awake*.
-- **Built-in safety guards** — 12-hour auto-restore fallback, configurable battery floor, thermal throttling protection, and lid close/open shell hooks (e.g., pause local LLMs when closing the lid).
-- **Menu bar + SSH-ready CLI** — Global hotkey (`⌃⌥⌘B`), minimal Retina menu bar icon (orange-red indicator when blacked out), and full CLI control.
+- **AC & Battery Power Plans** — Configure plugged-in and battery behavior separately; switches automatically within seconds of unplugging.
+- **3 Independent Switches per Plan** — *Stay awake after display sleep*, *Keep display on*, and *Keep awake when lid closes*. If a switch pauses due to low battery or high temperature, the menu bar tells you why and resumes automatically when safe.
+- **Menu Bar + Always-Reachable Settings** — Minimal Retina menu bar icon (turns on a subtle orange-red indicator dot while blacked out). Hidden behind a MacBook notch? Just open `LidKeep.app` from Finder or Spotlight to bring up Settings immediately.
+- **Native Swift · Zero Bloat** — Universal binary (Apple Silicon + Intel), no Electron, zero third-party dependencies, no account, no telemetry, offline by default.
 
----
-
-## Quick Usage
-
-### Menu bar & hotkey
-- **`⌃⌥⌘B` (Turn Display Off)**: Cuts the backlight immediately while keeping macOS awake. Press again or move/tap to restore.
-- **Status: … ▸**: View active power plan, live blockers (missing helper, low battery, or high temperature), and toggle switches in one click.
-- **Re-open Settings anytime**: Launching `LidKeep.app` again from Finder or Spotlight opens Settings directly—even if the menu bar icon is tucked behind a MacBook notch.
-
-### CLI commands
 ```bash
 lidkeep off / on / status      # black out · restore · inspect (SSH-friendly)
 lidkeep doctor / plan          # environment self-check · active power plan
-lidkeep nosleep setup          # install privileged helper + enable anti-sleep
+lidkeep nosleep setup          # install privileged helper + enable closed-lid mode
 ```
 
-> **Tip**: Blanking the screen does not lock macOS. Press `⌃⌘Q` before stepping away.
+> **Security note**: Turning off the screen does **not** lock macOS. Press `⌃⌘Q` to lock before stepping away.
 
 ---
 
-## Install & Uninstall
+## FAQ
 
-- **One-liner (recommended)**: Run the `curl` script above — downloads the latest release, verifies `SHA256SUMS`, installs App + CLI, clears quarantine, and launches LidKeep.
-- **Homebrew**: `brew install --cask hoodas101/tap/lidkeep`
-- **Manual**: Download `.pkg` or `.dmg` from [Releases](../../releases/latest).
+<details>
+<summary><strong>Does LidKeep support Apple Silicon (M1 / M2 / M3 / M4) and Intel Macs?</strong></summary>
 
-> **First-launch note (Homebrew / manual downloads)**: Releases are ad-hoc signed (not Apple-notarized). If macOS Gatekeeper blocks launch, run once in Terminal:
-> ```bash
-> xattr -dr com.apple.quarantine /Applications/LidKeep.app
-> ```
-> Or on macOS 15+: open **System Settings → Privacy & Security** and click **Open Anyway**.
+Yes. Every release ships as a native universal binary (`arm64` + `x86_64`) for **macOS 13 Ventura and later**.
 
-**Uninstall** (quit LidKeep first, or run `./uninstall.sh` from a clone):
+</details>
 
+<details>
+<summary><strong>Will closed-lid mode overheat my MacBook in a backpack?</strong></summary>
+
+LidKeep includes built-in thermal monitoring, a configurable battery floor (default 20%), a 12-hour safety auto-restore fallback, and optional lid-close shell hooks so you can automatically stop heavy workloads (like local LLMs) the moment you close the lid.
+
+</details>
+
+<details>
+<summary><strong>Does it turn off external monitors?</strong></summary>
+
+LidKeep controls Apple's built-in display backlight via `DisplayServices`. External monitors connected over HDMI / DisplayPort / USB-C generally do not expose software backlight shutoff to macOS.
+
+</details>
+
+<details>
+<summary><strong>How do I uninstall LidKeep cleanly?</strong></summary>
+
+Quit LidKeep first (or run `./uninstall.sh` from a clone), then run:
 ```bash
 rm -rf /Applications/LidKeep.app
 rm -f /opt/homebrew/bin/lidkeep /usr/local/bin/lidkeep ~/.local/bin/lidkeep
@@ -97,20 +132,22 @@ rm -f ~/Library/LaunchAgents/com.lidkeep.*.plist
 rm -rf ~/Library/Application\ Support/LidKeep   # optional: remove saved settings
 ```
 
+</details>
+
 ---
 
 ## Requirements & Docs
 
-- **Requirements**: macOS 13 Ventura or later (Apple Silicon + Intel) with a built-in display (external monitors usually do not expose software backlight control).
-- **Documentation**: [DETAILS.md](docs/DETAILS.md) (full CLI, helper, thermal protection, FAQ) · [CONFIG.md](docs/CONFIG.md) (中文) · [COOKBOOK.md](docs/COOKBOOK.md) (中文)
+- **Requirements**: macOS 13 Ventura or later (Apple Silicon & Intel) with a built-in display.
+- **Deep-Dive Docs**: [DETAILS.md](docs/DETAILS.md) (full CLI, privileged helper, thermal guard) · [CONFIG.md](docs/CONFIG.md) (中文) · [COOKBOOK.md](docs/COOKBOOK.md) (中文) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## Support
 
-Built and maintained by one developer. [Star the repo](../../stargazers) · [Discussions](../../discussions) · [GitHub Sponsors](https://github.com/sponsors/Hoodas101)
+Built and maintained independently. If LidKeep saved your battery or fixed your remote desktop setup, consider giving it a [**Star**](../../stargazers) so more Mac users can find it — or join [Discussions](../../discussions) / [GitHub Sponsors](https://github.com/sponsors/Hoodas101).
 
 <p align="center">
-  <img src="docs/donate-wechat.png" alt="WeChat Pay" width="200">&nbsp;&nbsp;
-  <img src="docs/donate-alipay.jpg" alt="Alipay" width="200">
+  <img src="docs/donate-wechat.png" alt="WeChat Pay" width="190">&nbsp;&nbsp;
+  <img src="docs/donate-alipay.jpg" alt="Alipay" width="190">
 </p>
 
 ## License
