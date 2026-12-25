@@ -18,8 +18,7 @@
 </ul>
 
 <h3>关于签名</h3>
-<p>本安装包<b>未使用付费开发者证书签名</b>（ad-hoc）。若首次打开 App 被系统拦截，
-在「访达」中对 LidKeep.app 右键 → 打开 即可；安装脚本已尝试自动清除隔离标记。</p>
+<p>本安装包<b>未使用付费开发者证书签名</b>（ad-hoc）。安装脚本已自动清除隔离标记；若在 macOS 15+ 仍被系统拦截，请在「系统设置 → 隐私与安全性」中点击「仍要打开」，或在终端执行 <code>xattr -dr com.apple.quarantine /Applications/LidKeep.app</code>。</p>
 
 <h3>卸载</h3>
 <p>源码方式：<code>make uninstall</code><br>

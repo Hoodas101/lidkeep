@@ -30,9 +30,11 @@ struct RuntimeState: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // decodeIfPresent + 默认值：与 Config 同一纪律，旧文件缺字段不能整份解不出。
-        lidAwake = try c.decodeIfPresent(Bool.self, forKey: .lidAwake) ?? false
-        lastUpdateCheckAt = try c.decodeIfPresent(Double.self, forKey: .lastUpdateCheckAt) ?? 0
+        // 逐字段 try? 容错：单字段类型损坏（如 lastUpdateCheckAt 写成字符串）只回退该字段，
+        // 绝不抛错导致整份 RuntimeState 丢失（特别是 lidAwake）。
+        lidAwake = (try? c.decodeIfPresent(Bool.self, forKey: .lidAwake)) ?? false
+        let rawTs = (try? c.decodeIfPresent(Double.self, forKey: .lastUpdateCheckAt)) ?? 0
+        lastUpdateCheckAt = (rawTs.isFinite && rawTs >= 0) ? rawTs : 0
     }
 }
 
@@ -71,6 +73,10 @@ private func legacyRuntimeFromConfig() -> RuntimeState {
 /// 状态与设置是两份文件，设置读不出来不影响状态的可写性。
 @discardableResult
 func saveRuntime(_ r: RuntimeState) -> Bool {
+    withConfigLock { saveRuntimeUnlocked(r) }
+}
+
+private func saveRuntimeUnlocked(_ r: RuntimeState) -> Bool {
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
     guard let d = try? enc.encode(r) else { return false }
     let tmp = runtimeFile + ".tmp." + UUID().uuidString
@@ -80,6 +86,7 @@ func saveRuntime(_ r: RuntimeState) -> Bool {
     close(fd)
     guard wrote else { try? fm.removeItem(atPath: tmp); return false }
     if rename(tmp, runtimeFile) != 0 { try? fm.removeItem(atPath: tmp); return false }
+    lastGoodRuntime = r
     return true
 }
 
@@ -91,6 +98,6 @@ func updateRuntime(_ mutate: (inout RuntimeState) -> Void) {
     withConfigLock {
         var r = loadRuntime()
         mutate(&r)
-        _ = saveRuntime(r)
+        _ = saveRuntimeUnlocked(r)
     }
 }

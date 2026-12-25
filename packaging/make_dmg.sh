@@ -61,7 +61,11 @@ LidKeep —— 关屏但不睡眠
 Install / 安装:
   1. Drag LidKeep.app into the Applications folder on the right
      把 LidKeep.app 拖进右边的 Applications 文件夹
-  2. (Optional) Double-click "Install Command-Line Tool.command" to install the CLI,
+  2. First launch (if macOS Gatekeeper says "damaged" or blocks opening):
+     首次打开若系统提示「已损坏」或拦截（因未购买付费 Apple 公证证书），在终端执行一次：
+       xattr -dr com.apple.quarantine /Applications/LidKeep.app
+     或前往「系统设置 → 隐私与安全性」点击「仍要打开」。
+  3. (Optional) Double-click "Install Command-Line Tool.command" to install the CLI,
      then run: lidkeep nosleep setup
      （可选）双击「Install Command-Line Tool.command」装好 CLI，然后执行
      lidkeep nosleep setup 一键开启防睡眠

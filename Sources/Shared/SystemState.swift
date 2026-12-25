@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import Carbon.HIToolbox
+import IOKit.ps
 import Darwin
 
 // MARK: - 系统状态的读写（Bar 与 CLI 共用的唯一一份实现）
@@ -418,6 +419,36 @@ func batteryStatus() -> Battery {
             b.discharging = parts.contains("discharging")
             return b
         }
+    }
+    // 优先走 IOKit 进程内查询（~0.1ms，免 fork/exec pmset），仅在 IOKit 不可用时回退 pmset
+    if let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() {
+        let providingType = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() as String?
+        if let providingType {
+            b.onBattery = (providingType == kIOPSBatteryPowerValue)
+        }
+        if let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] {
+            for ps in list {
+                guard let desc = IOPSGetPowerSourceDescription(snapshot, ps)?.takeUnretainedValue() as? [String: Any] else { continue }
+                let type = desc[kIOPSTypeKey] as? String
+                if type == kIOPSInternalBatteryType || list.count == 1 {
+                    if let state = desc[kIOPSPowerSourceStateKey] as? String {
+                        b.onBattery = (state == kIOPSBatteryPowerValue)
+                    }
+                    let isCharging = (desc[kIOPSIsChargingKey] as? Bool) ?? false
+                    let isCharged  = (desc[kIOPSIsChargedKey] as? Bool) ?? false
+                    b.discharging = b.onBattery && !isCharging && !isCharged
+                    if let cur = desc[kIOPSCurrentCapacityKey] as? Int,
+                       let maxCap = desc[kIOPSMaxCapacityKey] as? Int, maxCap > 0 {
+                        let pct = min(100, max(0, (cur * 100) / maxCap))
+                        b.percent = pct
+                        b.percentKnown = true
+                    }
+                    break
+                }
+            }
+        }
+        if b.onBattery && !b.percentKnown { b.percent = 0 }
+        return b
     }
     guard let out = runCapture("/usr/bin/pmset", ["-g", "batt"]), !out.isEmpty else {
         // 连 pmset 都没跑起来：按「在电池上且已放空」处理，让保护生效。

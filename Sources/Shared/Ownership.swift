@@ -51,8 +51,42 @@ func pidIsCaffeinate(_ pid: Int32) -> Bool {
 /// 宽松归属判定：拿不到路径时**保守地判是**（保持早期行为，避免权限受限让功能整体不可用）。
 /// 只允许用于「要不要相信自家 pid 文件里记着的那个 pid」，不得用于批量 kill。
 func pidIsProbablyOurs(_ pid: Int32) -> Bool {
-    guard let p = procExecutablePath(pid) else { return true }
+    guard let p = procExecutablePath(pid) else {
+        // EPERM 说明该 PID 属于 root 或其他用户（典型于 PID 复用），绝不可能是当前用户的 lidkeep
+        if kill(pid, 0) != 0 && errno == EPERM { return false }
+        return true
+    }
     return executablePathIsOurs(p)
+}
+
+/// 等待指定进程退出（基于 kqueue EVFILT_PROC + NOTE_EXIT），进程一退出立即返回，
+/// 避免盲目 usleep 浪费数百毫秒。超时返回 false。
+@discardableResult
+func waitForPidExit(_ pid: Int32, timeoutMs: Int) -> Bool {
+    if kill(pid, 0) != 0 && errno == ESRCH { return true }
+    let kq = kqueue()
+    if kq < 0 {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { return true }
+            usleep(10_000)
+        }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+    defer { close(kq) }
+    var ev = kevent(
+        ident: UInt(pid),
+        filter: Int16(EVFILT_PROC),
+        flags: UInt16(EV_ADD | EV_ONESHOT),
+        fflags: UInt32(NOTE_EXIT),
+        data: 0,
+        udata: nil
+    )
+    var out = kevent()
+    var ts = timespec(tv_sec: timeoutMs / 1000, tv_nsec: (timeoutMs % 1000) * 1_000_000)
+    let r = kevent(kq, &ev, 1, &out, 1, &ts)
+    if r > 0 { return true }
+    return kill(pid, 0) != 0 && errno == ESRCH
 }
 
 /// 进程的完整命令行。只用来**读角色**（例如参数里有没有 `nosleep-daemon`），

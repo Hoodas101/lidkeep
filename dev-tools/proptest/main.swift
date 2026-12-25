@@ -294,6 +294,7 @@ struct NSModel {
     var daemon: NSLevel = .none
     var stateFile: NSLevel = .none
     var pmsetOn: Bool = false
+    var wantSystem: Bool = false
     /// 读者（status / 菜单栏 / 巡检）唯一能看到的东西
     var believed: NSLevel { stateFile }
 }
@@ -306,9 +307,9 @@ enum NSOp: String, CaseIterable {
 func applyNS(_ op: NSOp, to m: inout NSModel, repair: Bool) {
     switch op {
     case .startSystem:
-        m.daemon = .system; m.pmsetOn = true; m.stateFile = .system
+        m.daemon = .system; m.pmsetOn = true; m.stateFile = .system; m.wantSystem = true
     case .startCaffeinate:
-        m.daemon = .caffeinate; m.stateFile = .caffeinate
+        m.daemon = .caffeinate; m.stateFile = .caffeinate; m.wantSystem = false
     case .externalPmsetOff:
         if m.daemon == .system { m.pmsetOn = false }
     case .daemonRecheck:
@@ -317,9 +318,10 @@ func applyNS(_ op: NSOp, to m: inout NSModel, repair: Bool) {
             if repair { m.stateFile = .caffeinate }   // B1 的修复点
         }
     case .patrol:
-        // 巡检只能看状态文件。它看到 system 而守护不是 system 才动手 ——
-        // 状态文件若还写着 system，这里永远不会触发，这就是 B1 的关键。
-        if m.believed == .system && m.daemon != .system {
+        // 巡检依据「用户意图 wantSystem + 状态文件 believed」决定是否拉回 system：
+        // 若状态文件停留在假的 system（repair=false），巡检永远不会触发；
+        // 若状态文件如实降为 caffeinate（repair=true），巡检即可拉回 system。
+        if m.wantSystem && m.believed != .system {
             m.daemon = .system; m.pmsetOn = true; m.stateFile = .system
         }
     }
@@ -371,6 +373,57 @@ if newModel.path.isEmpty {
 } else {
     failCount += 1
     print("  ✗ 修复后仍有反例：\(newModel.path)")
+}
+
+print("")
+print("【5】RuntimeState、归属判定与环境变量隔离")
+
+// I10 RuntimeState 逐字段容错：单个坏字段绝不抹掉另一个合法字段
+check("RuntimeState 单字段损坏只丢该字段，其余保留", gen: { r in
+    let wantAwake = r.bool()
+    let badTs = ["\"bad\"", "null", "[1]", "true", "-5", "1e999"][r.int(0, 5)]
+    return (wantAwake, "{\"lidAwake\":\(wantAwake),\"lastUpdateCheckAt\":\(badTs)}")
+}, shrink: { _ in [] }) { (wantAwake, json) in
+    guard let st = try? JSONDecoder().decode(RuntimeState.self, from: Data(json.utf8)) else {
+        return false
+    }
+    return st.lidAwake == wantAwake && st.lastUpdateCheckAt == 0
+}
+
+// I11 saveRuntime 成功写盘后同步 lastGoodRuntime，后续读失败不退回旧值
+check("saveRuntime 同步更新 lastGoodRuntime", gen: { r in (r.bool(), Double(r.int(0, 1_000_000))) }, shrink: { _ in [] }) { (awake, ts) in
+    var r = RuntimeState(); r.lidAwake = awake; r.lastUpdateCheckAt = ts
+    guard saveRuntime(r) else { return false }
+    // 故意写坏 runtime.json，验证 loadRuntime 返回刚提交的 r 而非旧缓存
+    try? "{corrupt".write(toFile: runtimeFile, atomically: true, encoding: .utf8)
+    let got = loadRuntime()
+    _ = saveRuntime(r)
+    return got.lidAwake == awake && got.lastUpdateCheckAt == ts
+}
+
+// I12 stripSimulationEnv 清除全部 LK_SIMULATE_* 且保留 LIDKEEP_LANG 与无关变量
+check("stripSimulationEnv 只剔除仿真变量并保留 LIDKEEP_LANG", gen: { (r: inout RNG) -> [String: String] in
+    var env: [String: String] = [:]
+    env["LIDKEEP_LANG"] = ["zh", "en", "ja", "de"][r.int(0, 3)]
+    env["PATH"] = "/usr/bin:/bin"
+    env["LK_SIMULATE_BATTERY"] = "15,batt,discharging"
+    env["LK_SIMULATE_LID"] = "1"
+    env["LK_SIMULATE_EXTRA_\(r.int(0, 99))"] = "x"
+    return env
+}, shrink: { _ in [] }) { env in
+    let out = stripSimulationEnv(env)
+    let noSim = out.keys.allSatisfy { !$0.hasPrefix("LK_SIMULATE_") }
+    return noSim && out["LIDKEEP_LANG"] == env["LIDKEEP_LANG"] && out["PATH"] == env["PATH"]
+}
+
+// I13 executablePathIsOurs 仅取决于 basename，不受父目录或无关命令名干扰
+check("executablePathIsOurs 仅匹配 basename", gen: { (r: inout RNG) -> String in
+    let dirs = ["/usr/bin/", "/Applications/LidKeep.app/Contents/MacOS/", "/tmp/lidkeep/", "/opt/homebrew/bin/"]
+    let names = ["lidkeep", "LidKeep", "grep", "bash", "lidkeep-helper", "my_lidkeep"]
+    return dirs[r.int(0, dirs.count - 1)] + names[r.int(0, names.count - 1)]
+}, shrink: { _ in [] }) { path in
+    let base = (path as NSString).lastPathComponent
+    return executablePathIsOurs(path) == (base == "lidkeep" || base == "LidKeep")
 }
 
 print("")

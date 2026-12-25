@@ -13,7 +13,12 @@ chmod 755 "$CLI" 2>/dev/null || true
 # 以当前登录用户启动菜单栏 App（安装器本身是 root，必须切换用户上下文）
 CU=$(stat -f "%Su" /dev/console 2>/dev/null || true)
 if [ -n "$CU" ] && [ "$CU" != "root" ] && [ -d "$APP" ]; then
-  su - "$CU" -c "open -a LidKeep" 2>/dev/null || true
+  CU_UID=$(id -u "$CU" 2>/dev/null || true)
+  if [ -n "$CU_UID" ]; then
+    launchctl asuser "$CU_UID" open -a "$APP" 2>/dev/null || su - "$CU" -c "open -a '$APP'" 2>/dev/null || true
+  else
+    su - "$CU" -c "open -a '$APP'" 2>/dev/null || true
+  fi
 fi
 
 exit 0

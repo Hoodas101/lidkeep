@@ -10,6 +10,26 @@ changed).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-25
+
+### Added
+
+- **Redesigned App Icon & Matching Menu Bar Icon**: Replaced the legacy icon with a warm ceramic matte industrial design (debossed dark screen + Braun orange-red active indicator dot), paired with a custom Retina vector `18×18pt` menu bar icon (hollow frame when display is on; filled screen + `#E84A27` active dot when display is off).
+- **Reopen Settings on Dock/Finder Double-Click**: Implemented `applicationShouldHandleReopen` so double-clicking `LidKeep.app` while already running (e.g., when hidden behind a MacBook notch) opens the Settings window immediately.
+- **Expanded Property Tests (`I10–I13`)**: Added property tests for `RuntimeState` per-field resilience, `saveRuntime` cache coherence, `stripSimulationEnv` isolation, and `executablePathIsOurs` basename-only matching; fixed `NSModel` patrol recovery liveness.
+
+### Changed
+
+- **In-Process IOKit Battery Queries**: `batteryStatus()` now queries `IOPSCopyPowerSourcesInfo()` in-process (~0.1 ms, zero `fork`/`exec`) with automatic fallback to `pmset -g batt`.
+- **Event-Driven Process Takeover (`kqueue`)**: Replaced hard-coded `usleep(500_000)` / `usleep(800_000)` waits in `killSiblingInstances` and `takeoverServiceSlot` with `kqueue` (`EVFILT_PROC` + `NOTE_EXIT`).
+- **Installer & Gatekeeper Experience**: Upgraded `.pkg` `postinstall` to launch the app via `launchctl asuser` (fixing silent launch failures from Installer's root context) and updated DMG `Read Me.txt` and `README-install.html` with macOS 15+ Gatekeeper instructions (`xattr -dr com.apple.quarantine`).
+
+### Fixed
+
+- **RuntimeState Per-Field Decode Resilience**: Changed `try` to `try?` in `RuntimeState.init(from:)` so a single mistyped field no longer wipes `lidAwake`.
+- **RuntimeState Lock & Cache Coherence**: Wrapped `saveRuntime` in `withConfigLock` and synced `lastGoodRuntime` on successful writes.
+- **PID Reuse Safety (`EPERM`)**: `pidIsProbablyOurs` now returns `false` when `kill(pid, 0)` reports `EPERM`, preventing recycled root/system PIDs from being mistaken for LidKeep.
+
 ## [2.2.9] - 2026-12-07
 
 ### Added

@@ -1425,7 +1425,7 @@ final class ScreenController {
             // 记下旧实例是否在持有系统级开关：被 SIGKILL 的进程不会跑 stopNosleep
             let heldSystemSwitch = systemSleepDisabled() == true
             app.terminate()
-            usleep(500_000)
+            _ = waitForPidExit(oldPid, timeoutMs: 500)
             if app.isTerminated == false {
                 blog("bar: 旧实例未响应，强制终止 pid=\(oldPid)")
                 app.forceTerminate()
@@ -1476,8 +1476,10 @@ final class ScreenController {
         let which = (name == "LidKeep") ? L("上一个 LidKeep 实例") : "lidkeep daemon"
         blog("bar: 接管 service.pid，终止旧 \(which) pid=\(pid)")
         kill(pid, SIGTERM)
-        usleep(800_000)
-        if kill(pid, 0) == 0 { kill(pid, SIGKILL); usleep(200_000) }   // 顽固时升级
+        if !waitForPidExit(pid, timeoutMs: 800) {
+            kill(pid, SIGKILL)
+            _ = waitForPidExit(pid, timeoutMs: 200)   // 顽固时升级
+        }
     }
 
     /// config.json 被改动（包括用 CLI 修改）时自动重载，无需重启
@@ -2864,7 +2866,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let b = statusItem.button {
             b.image = icon(blacked: false)
-            b.image?.isTemplate = true
             b.toolTip = L("LidKeep —— 点击打开菜单")
         }
         menu = buildMenu()
@@ -2916,14 +2917,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// 已在后台运行（例如图标被刘海遮挡）时，用户再次双击 .app 直接唤起设置窗口，避免误以为「打不开」
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings(nil)
+        return true
+    }
+
+    /// 风格 B 配套菜单栏双态矢量图标（18×18pt）：
+    /// 常态（亮屏）为镂空外壳 + 镂空屏幕 + 单色微点（isTemplate=true 原生适配）；
+    /// 熄屏激活态为实心屏幕 + 博朗橘红运行微点（#E84A27），主体随 NSColor.labelColor 自动适配深浅菜单栏。
     private func icon(blacked: Bool) -> NSImage? {
-        let name = blacked ? "moon.fill" : "sun.max.fill"
-        // 显式定字号字重：SF Symbol 默认渲染在菜单栏里偏细、与其他图标视觉重量不一致
-        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        if let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) {
-            return base.withSymbolConfiguration(cfg)
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            let outer = NSBezierPath(
+                roundedRect: NSRect(x: 1.4, y: 1.4, width: 15.2, height: 15.2),
+                xRadius: 3.8, yRadius: 3.8
+            )
+            outer.lineWidth = 1.45
+
+            let screen = NSBezierPath(
+                roundedRect: NSRect(x: 4.4, y: 6.2, width: 9.2, height: 6.6),
+                xRadius: 1.4, yRadius: 1.4
+            )
+            screen.lineWidth = 1.1
+
+            let dotR: CGFloat = blacked ? 1.15 : 0.98
+            let dot = NSBezierPath(ovalIn: NSRect(
+                x: 13.6 - dotR, y: 4.2 - dotR,
+                width: dotR * 2, height: dotR * 2
+            ))
+
+            let fg = blacked ? NSColor.labelColor : NSColor.black
+            fg.setStroke()
+            outer.stroke()
+
+            if blacked {
+                fg.setFill()
+                screen.fill()
+                NSColor(srgbRed: 232 / 255.0, green: 74 / 255.0, blue: 39 / 255.0, alpha: 1).setFill()
+                dot.fill()
+            } else {
+                screen.stroke()
+                fg.setFill()
+                dot.fill()
+            }
+            return true
         }
-        return NSImage(systemSymbolName: "display", accessibilityDescription: nil)
+        img.isTemplate = !blacked
+        return img
     }
 
     // MARK: 菜单
@@ -3012,7 +3053,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refreshUI() {
         let blacked = ctl.blacked
         statusItem.button?.image = icon(blacked: blacked)
-        statusItem.button?.image?.isTemplate = true
         // 菜单栏徽标：快捷键异常优先于「有新版本」——前者会直接影响使用
         statusItem.button?.title = hotkeyUnavailable ? "⚠" : (newVersion != nil ? "⬆" : "")
         statusItem.button?.toolTip = hotkeyUnavailable
