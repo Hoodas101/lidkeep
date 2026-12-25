@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -59,7 +59,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: write
       id-token: write          # GitHub artifact attestation 必需
