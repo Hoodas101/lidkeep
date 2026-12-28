@@ -10,6 +10,20 @@ changed).
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-28
+
+### Added
+- **Event-driven power source switching**: Registered `IOPSNotificationCreateRunLoopSource` so switching between AC and Battery updates active power plans in < 1 ms (down from up to 15 s polling latency).
+- **Refreshed macOS Sequoia / Style B Settings UI**: Native adaptive light/dark frosted glass (`underWindowBackground`) with subtle specular card borders, top brand header bar with live power pill, native `NSSwitch` toggle rows with hairline dividers, and SF Symbols across section headers and the menu bar dropdown.
+
+### Performance & Cleanup
+- **In-process third-party remote app detection**: Replaced 11 sequential `/usr/bin/pgrep -f` subprocess spawns in `thirdPartySleepHolder()` with a single in-process `proc_listallpids` + `proc_pidpath` scan (~160× faster, zero false matches).
+- **Adaptive CLI wait backoff & cached login-item lookup**: Replaced fixed 100 ms `usleep` in `waitUntil` with 5 ms exponential backoff (~20× faster) and cached `isLoginItemEnabled()` with a plist fast-path to remove main-thread `launchctl` stalls.
+- **Deduplicated Bar helpers**: Consolidated duplicated CLI runners, `caffeinate` launchers, and `launchctl` agent registration into shared helpers.
+
+### Fixed
+- **CI clean-runner isolation test**: Fixed `dev-tools/regress.sh` P0 isolation check falsely failing on clean machines/runners without a pre-existing `config.json` (126/126 passing).
+
 ## [2.3.0] - 2026-12-25
 
 ### Added

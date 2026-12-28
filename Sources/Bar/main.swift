@@ -10,6 +10,7 @@ import Cocoa
 import CoreGraphics
 import Carbon.HIToolbox
 import Darwin
+import IOKit.ps
 
 // MARK: - 路径（与 CLI 完全一致）
 
@@ -20,19 +21,62 @@ let barPlist = home + "/Library/LaunchAgents/com.lidkeep.bar.plist"
 /// CLI 二进制路径：合盖模式以独立的 CLI 守护进程持有 disablesleep，
 /// 从而在持有者账本里与黑屏联动（App 自身 pid）互不干扰。
 let cliCandidates = ["/opt/homebrew/bin/lidkeep", "/usr/local/bin/lidkeep"]
-let cliPath: String = cliCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) ?? cliCandidates[0]
+func findCLIBinary() -> String? { cliCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) }
+let cliPath: String = findCLIBinary() ?? cliCandidates[0]
 
-/// 以 launchd 实际注册状态为准：plist 文件存在但没 bootstrap 时，开机并不会启动
-func isLoginItemEnabled() -> Bool {
-    let t = Process()
-    t.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    t.arguments = ["print", "gui/\(getuid())/\(barLabel)"]
-    t.standardOutput = FileHandle.nullDevice
-    t.standardError = FileHandle.nullDevice
-    t.standardInput = FileHandle.nullDevice
-    do { try t.run() } catch { return false }
-    t.waitUntilExit()
-    return t.terminationStatus == 0
+/// 后台异步调用 CLI 并返回合并输出（供设置面板与菜单栏共用，避免重复实现）
+func runCLIAsync(cli: String, args: [String], onDone: @escaping (String) -> Void) {
+    DispatchQueue.global(qos: .userInitiated).async {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: cli); p.arguments = args
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        var out = ""
+        if (try? p.run()) != nil {
+            out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            p.waitUntilExit()
+        } else { out = L("无法启动 ") + cli }
+        DispatchQueue.main.async { onDone(out) }
+    }
+}
+
+/// 统一启动 caffeinate 子进程（-w 绑定本进程，异常退出自动回收）
+func spawnCaffeinate(_ flags: String) -> Process? {
+    let c = Process()
+    c.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+    c.arguments = [flags, "-w", String(ProcessInfo.processInfo.processIdentifier)]
+    return (try? c.run()) != nil ? c : nil
+}
+
+private var cachedLoginState: (value: Bool, at: Date)?
+/// 以 launchd 实际注册状态为准，带 5s 缓存与 plist 存在性快路径，避免主线程频繁 fork launchctl
+func isLoginItemEnabled(forceRefresh: Bool = false) -> Bool {
+    if !forceRefresh, let c = cachedLoginState, Date().timeIntervalSince(c.at) < 5.0 { return c.value }
+    guard fm.fileExists(atPath: barPlist) else {
+        cachedLoginState = (false, Date())
+        return false
+    }
+    let ok = sh("/bin/launchctl", ["print", "gui/\(getuid())/\(barLabel)"]) == 0
+    cachedLoginState = (ok, Date())
+    return ok
+}
+
+/// 注册或注销登录自启 LaunchAgent（设置面板与菜单栏共用）
+@discardableResult
+func applyLoginAgent(enabled: Bool, kickstart: Bool = false) -> Int32 {
+    cachedLoginState = nil
+    let gui = "gui/\(getuid())"
+    guard enabled else {
+        sh("/bin/launchctl", ["bootout", "\(gui)/\(barLabel)"])
+        try? fm.removeItem(atPath: barPlist)
+        cachedLoginState = (false, Date())
+        return 0
+    }
+    try? loginItemPlist().write(toFile: barPlist, atomically: true, encoding: .utf8)
+    sh("/bin/launchctl", ["bootout", "\(gui)/\(barLabel)"])
+    var r = sh("/bin/launchctl", ["bootstrap", gui, barPlist])
+    if r != 0 { r = sh("/bin/launchctl", ["load", "-w", barPlist]) }
+    if kickstart { sh("/bin/launchctl", ["kickstart", "-k", "\(gui)/\(barLabel)"]) }
+    cachedLoginState = (r == 0, Date())
+    return r
 }
 let barLabel = "com.lidkeep.bar"
 
@@ -333,7 +377,8 @@ final class ScreenController {
     var pinTimer: Timer?
     var timeoutTimer: Timer?
     var battTimer: Timer?
-    var powerTimer: Timer?       // 电源来源轮询（拔插电源 → 切换方案）
+    var powerTimer: Timer?       // 电源来源巡检兜底
+    private var powerRunLoopSource: CFRunLoopSource?
     /// 合盖守护拉起失败后的退避时间与原因。
     ///
     /// 原因用枚举而不是字符串：巡检要靠它判断「这个原因会不会自行消失」，
@@ -725,11 +770,7 @@ final class ScreenController {
     /// 黑屏期间持有 caffeinate，阻止空闲/显示器睡眠（-w 保证退出即回收）
     private func startCaff() {
         guard caff == nil else { return }
-        let c = Process()
-        c.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        c.arguments = ["-di", "-w", String(ProcessInfo.processInfo.processIdentifier)]
-        try? c.run()
-        caff = c
+        caff = spawnCaffeinate("-di")
     }
 
     @discardableResult
@@ -746,12 +787,7 @@ final class ScreenController {
             let b = batteryStatus()
             return reject((L("电量 ") + "\(b.percent)" + L("% 低于下限 ") + "\(cfg.batteryFloor)" + L("%，已取消开启防睡眠（避免耗尽电池）")))
         }
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let c = Process()
-        c.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        c.arguments = ["-dis", "-w", String(pid)]
-        try? c.run()
-        nosleepCaff = c
+        nosleepCaff = spawnCaffeinate("-dis")
         nosleepOn = true
         // -dis 已覆盖 -d -i，不必再单独持有黑屏用的 caffeinate；
         // 同理「息屏后保持唤醒」的 -is 也被覆盖，留着就是两条重复断言
@@ -814,11 +850,7 @@ final class ScreenController {
             onStateChange?()
             return
         }
-        let c = Process()
-        c.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        c.arguments = ["-d", "-w", String(ProcessInfo.processInfo.processIdentifier)]
-        try? c.run()
-        displayCaff = c
+        displayCaff = spawnCaffeinate("-d")
         blog("bar: 保持屏幕常亮已开启（阻止显示器自动睡眠）")
         onStateChange?()
     }
@@ -868,12 +900,8 @@ final class ScreenController {
             onStateChange?()
             return false
         }
-        let c = Process()
-        c.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        // -w 本进程：App 一旦退出（哪怕被强杀）caffeinate 自动退出，不留孤儿断言
-        c.arguments = ["-is", "-w", String(ProcessInfo.processInfo.processIdentifier)]
-        do { try c.run() } catch {
-            blog("bar: 息屏后保持唤醒启动失败 \(error)")
+        guard let c = spawnCaffeinate("-is") else {
+            blog("bar: 息屏后保持唤醒启动失败")
             return false
         }
         keepCaff = c
@@ -1344,13 +1372,25 @@ final class ScreenController {
     /// 电源来源监听：拔掉 / 插上电源时自动切到对应的那套方案。
     /// 与电量守卫共用同一套 Timer 约定（挂 .common 模式），避免菜单滚动时停摆。
     private func startPowerSourceWatcher() {
+        // IOKit 电源来源事件回调：拔插电源毫秒级即时切换方案，不再等待 15 秒轮询
+        if powerRunLoopSource == nil {
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            if let src = IOPSNotificationCreateRunLoopSource({ ptr in
+                guard let ptr else { return }
+                let ctl = Unmanaged<ScreenController>.fromOpaque(ptr).takeUnretainedValue()
+                DispatchQueue.main.async {
+                    cachedOnBattery = nil
+                    if switchPlanIfPowerSourceChanged() { ctl.onStateChange?() }
+                }
+            }, ctx)?.takeRetainedValue() {
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+                powerRunLoopSource = src
+            }
+        }
         powerTimer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let self else { return }
             if switchPlanIfPowerSourceChanged() { self.onStateChange?() }
-            // 待恢复的内屏亮度与「方案要求什么」无关：只要此刻已开盖就该还回去。
-            // 放在这里而不是 patrolLidDaemon 里 —— 后者在方案不要求合盖运行时直接早退，
-            // 于是用户一改方案，那块亮度就永远等不到恢复（屏幕一直是黑的）。
             if consumePendingBrightness() { blog("bar: 已恢复上次合盖退出时保留的内屏亮度") }
             self.patrolLidDaemon()
         }
@@ -1671,34 +1711,29 @@ final class FlippedView: NSView { override var isFlipped: Bool { true } }
 ///
 /// 换成一个普通 NSView + 普通约束之后，高度就是「内容 + 内边距」，与任何子视图的
 /// 固有高度同步，不再有第二条计算路径。
+/// 风格 B 陶瓷/曜石自适应毛玻璃卡片：浅色为温润陶瓷雾白，深色为细腻曜石半透，配 0.5pt 微光内描边。
 final class CardView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        // 大圆角 + 连续曲率：这是 macOS 26 起卡片的标准形状，10 那种圆角偏方。
         layer?.cornerRadius = 14
         layer?.cornerCurve = .continuous
-        // 不画边。之前那圈 0.5pt 的 separator 在 2x 屏上就是一条实心 1px 硬线，
-        // 正是「线条硬朗」的来源；现在靠填色差分层，边界交给玻璃本身。
-        layer?.borderWidth = 0
+        layer?.borderWidth = 0.5
         applyColors()
     }
     required init?(coder: NSCoder) { fatalError("未使用 nib") }
-
-    /// 深浅色切换时重算颜色。layer 的 cgColor 不会跟着外观自动变，
-    /// 必须在 viewDidChangeEffectiveAppearance 里重新解析一次。
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyColors()
     }
-
     private func applyColors() {
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        // 半透明而不是实色：卡片下面就是窗口的毛玻璃，实色会把质感整块盖掉。
-        // 深色下 0.05、浅色下 0.52 —— 比上一版再压一档，卡片是「浮起一层」而不是
-        // 「一块贴上去的灰板」。
-        layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.08)
-                                       : NSColor.white.withAlphaComponent(0.52)).cgColor
+        layer?.backgroundColor = (dark
+            ? NSColor.white.withAlphaComponent(0.075)
+            : NSColor(calibratedRed: 0.99, green: 0.985, blue: 0.975, alpha: 0.78)).cgColor
+        layer?.borderColor = (dark
+            ? NSColor.white.withAlphaComponent(0.13)
+            : NSColor.black.withAlphaComponent(0.075)).cgColor
     }
 }
 
@@ -1848,7 +1883,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var cfg = loadConfig()          // 面板内的编辑副本，保存时才写回生效
 
     // 热键
-    private var hkEnableBtn: NSButton!
+    private var hkEnableBtn: NSSwitch!
     private var hkRecorder: HotkeyRecorder!
     private var hkStatusLabel: NSTextField!
     private var timeoutPop: NSPopUpButton!
@@ -1856,25 +1891,28 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private var battSlider: NSSlider!
     private var battValueLabel: NSTextField!
     private var battActionBtns: [NSButton] = []
-    // 通用：接通电源 / 使用电池两套方案
-    private var acKeepBtn: NSButton!      // 息屏后保持唤醒（接通电源）
-    private var acDispBtn: NSButton!      // 保持屏幕常亮（接通电源）
-    private var acLidPop: NSPopUpButton!  // 合盖时（接通电源）
-    private var battKeepBtn: NSButton!
-    private var battDispBtn: NSButton!
+    // 方案：接通电源 / 使用电池
+    private var acKeepBtn: NSSwitch!
+    private var acDispBtn: NSSwitch!
+    private var acLidPop: NSPopUpButton!
+    private var battKeepBtn: NSSwitch!
+    private var battDispBtn: NSSwitch!
     private var battLidPop: NSPopUpButton!
-    private var lidBlackoutBtn: NSButton!
-    private var lidOnCommandField: NSTextField!    // 合盖时执行的命令
-    private var lidOffCommandField: NSTextField!   // 开盖时执行的命令
-    private var lidTimeoutPop: NSPopUpButton!      // 合盖保持唤醒的时限
+    private var lidBlackoutBtn: NSSwitch!
+    private var lidOnCommandField: NSTextField!
+    private var lidOffCommandField: NSTextField!
+    private var lidTimeoutPop: NSPopUpButton!
     private var helperLabel: NSTextField!
     private var helperBtn: NSButton!
     private var restorePop: NSPopUpButton!
     private var restoreSlider: NSSlider!
     private var restoreValueLabel: NSTextField!
     // 其他
-    private var loginBtn: NSButton!
-    private var autoUpdateBtn: NSButton!
+    private var loginBtn: NSSwitch!
+    private var autoUpdateBtn: NSSwitch!
+    // 顶部电源胶囊
+    private var powerPillIcon: NSImageView!
+    private var powerPillLabel: NSTextField!
 
     private let timeoutChoices: [(String, Double)] = [
         (L("不启用（一直保持黑屏）"), 0),
@@ -1976,15 +2014,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         // 看起来只是「一块更灰的板子」，而不是玻璃。
         w.isOpaque = false
         w.backgroundColor = .clear
-        // .hudWindow 是**深色**材质（不随系统外观变浅）。若让它跟着浅色外观走，
-        // labelColor 会解析成黑字，压在深色玻璃上等于看不见 —— 所以整窗钉成深色外观，
-        // 卡片与文字的动态颜色也随之按深色解析。想要「浅色系统里也是浅色面板」，
-        // 就得换回 .underWindowBackground，那是另一套取舍。
-        w.appearance = NSAppearance(named: .darkAqua)
         let fx = NSVisualEffectView()
-        fx.material = .hudWindow
+        fx.material = .underWindowBackground
         fx.blendingMode = .behindWindow
-        fx.state = .followsWindowActiveState
+        fx.state = .active
 
         let root = NSView()
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -1996,11 +2029,26 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             root.bottomAnchor.constraint(equalTo: fx.bottomAnchor)
         ])
 
+        // 顶部品牌栏：风格 B 应用图标 + LidKeep 标题 + 版本胶囊 + 右侧分段导航
+        let iconView = NSImageView()
+        iconView.image = NSApp.applicationIconImage
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 30),
+            iconView.heightAnchor.constraint(equalToConstant: 30)
+        ])
+        let brandTitle = NSTextField(labelWithString: "LidKeep")
+        brandTitle.font = .systemFont(ofSize: 16, weight: .semibold)
+        brandTitle.textColor = .labelColor
+        let verPill = NSTextField(labelWithString: "v\(LK_VERSION)")
+        verPill.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+        verPill.textColor = .secondaryLabelColor
+        let brandRow = row([iconView, brandTitle, verPill], spacing: 8)
+
         segmented = NSSegmentedControl(labels: [L("方案"), L("电池"), L("通用")],
                                        trackingMode: .selectOne,
                                        target: self, action: #selector(onSegmentChanged(_:)))
-        // .automatic 让系统按当前 macOS 版本给样式：写死 .rounded 就会永远停在
-        // 旧那一套（这是「跟随最新设计语言」与「钉死某个外观」的区别）。
         segmented.segmentStyle = .automatic
         segmented.selectedSegment = 0
         segmented.translatesAutoresizingMaskIntoConstraints = false
@@ -2020,17 +2068,17 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             ])
         }
 
+        root.addSubview(brandRow)
         root.addSubview(segmented)
         root.addSubview(pageContainer)
         NSLayoutConstraint.activate([
-            // 居中而不是左对齐：这是 macOS 应用「偏好设置」工具栏的排法
-            // （Safari / 邮件都是居中一排），左对齐会读成「筛选器」而不是「页签」。
-            segmented.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            // 38 = 红绿灯那一行的下方。窗口现在没有标题栏底，控件直接从顶部算起。
-            segmented.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
+            brandRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            brandRow.topAnchor.constraint(equalTo: root.topAnchor, constant: 32),
+            segmented.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            segmented.centerYAnchor.constraint(equalTo: brandRow.centerYAnchor),
             pageContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
             pageContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
-            pageContainer.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 12),
+            pageContainer.topAnchor.constraint(equalTo: brandRow.bottomAnchor, constant: 14),
             pageContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
         w.contentView = fx
@@ -2062,23 +2110,15 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let stack = column()
         stack.addArrangedSubview(statusCard())
 
-        // 接通电源 / 使用电池两套：拔插电源是两种场景，不该共用一套设置。
-        // 三项互不排斥——前两项一个管系统睡眠、一个管显示器睡眠，合盖行为独立于两者。
-        stack.addArrangedSubview(group(L("接通电源时"), planRows(
+        stack.addArrangedSubview(group(L("接通电源时"), symbol: "bolt.fill", planRows(
             keep: &acKeepBtn, disp: &acDispBtn, lid: &acLidPop, ac: true)))
-        stack.addArrangedSubview(group(L("使用电池时"), planRows(
+        stack.addArrangedSubview(group(L("使用电池时"), symbol: "battery.75", planRows(
             keep: &battKeepBtn, disp: &battDispBtn, lid: &battLidPop, ac: false)))
 
-        // 标签只写「做什么」，为什么这么做放进下面那句说明：
-        // 「合盖时熄灭内屏」原来有两个读不出来的词——「熄灭」（是把亮度调到 0，
-        // 不是断电）和「内屏」（相对外接屏而言，可这里根本没有第二个屏可对比）。
-        lidBlackoutBtn = checkbox(L("合盖后关掉内屏"), #selector(onLidBlackoutToggled(_:)))
-        lidBlackoutBtn.toolTip = L("合盖后把内屏亮度降到 0，开盖自动恢复；由合盖守护执行")
+        let (lidBlackoutRow, lidSw) = toggleRow(L("合盖后关掉内屏"), #selector(onLidBlackoutToggled(_:)),
+            tip: L("合盖后把内屏亮度降到 0，开盖自动恢复；由合盖守护执行"))
+        lidBlackoutBtn = lidSw
         lidTimeoutPop = popup(lidTimeoutChoices, #selector(onLidTimeoutChanged(_:)))
-        // 行里只放「上限」和取值，到点会发生什么交给 tooltip。
-        // 这里试过写成「合盖超过 [30 分钟] 后允许睡眠」，读是读得通，但弹窗宽度
-        // 跟着最长那一项走（「不限（合盖后一直保持唤醒）」有 14 个字），
-        // 一行里一半是空的 —— 而这个面板最缺的就是横向空间。
         lidTimeoutPop.toolTip = L("到点后不再保持唤醒，Mac 按自己的设置睡眠")
         lidOnCommandField = commandField(#selector(onLidOnCommandChanged(_:)))
         lidOnCommandField.toolTip = L("合盖时以你的用户权限经 /bin/sh -c 执行，30 秒上限；留空则不执行")
@@ -2088,13 +2128,12 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         helperBtn.controlSize = .small
         helperLabel = wrapLabel("")
 
-        stack.addArrangedSubview(group(L("合盖运行"), stackOf([
-            lidBlackoutBtn,
+        stack.addArrangedSubview(group(L("合盖运行"), symbol: "laptopcomputer.slash", stackOf([
+            lidBlackoutRow,
+            hairline(),
             formRow(L("合盖时长上限"), lidTimeoutPop),
             labeledField(L("合盖执行"), lidOnCommandField),
             labeledField(L("开盖执行"), lidOffCommandField),
-            // 一句话同时回答两个「为什么」：为什么合盖了还要管屏幕（因为画面没停），
-            // 以及为什么这里改了没反应（因为方案里没开「保持唤醒」）。
             hint(L("合盖后屏幕会黑掉，但画面仍在渲染——远程桌面照样能用，开盖自动恢复。需先在某套方案里把「合盖时」设为「保持唤醒」；建议接电源使用。")),
             row([helperBtn]),
             helperLabel
@@ -2103,39 +2142,45 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         return scrollable(stack)
     }
 
-    /// 顶部状态条：一眼回答「此刻按哪套在跑、有没有东西没生效」。
-    ///
-    /// 原来这一行是灰色正文里的一句「当前：接通电源 —— …」，与下面的说明文字
-    /// 同色同号；真出问题时（助手没装、电量拦住）那半句也只是接在后面，读者扫不到。
-    /// 现在拆成「圆点 + 主句 + 异常句」：正常时只有一行绿点，异常时圆点转橙、
-    /// 第二行列出**具体哪一项没生效**，不占常驻空间。
     private func statusCard() -> NSView {
         statusDot = NSView()
         statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 3.5
+        statusDot.layer?.cornerRadius = 4.5
         statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            statusDot.widthAnchor.constraint(equalToConstant: 7),
-            statusDot.heightAnchor.constraint(equalToConstant: 7)
+            statusDot.widthAnchor.constraint(equalToConstant: 9),
+            statusDot.heightAnchor.constraint(equalToConstant: 9)
         ])
 
         statusTitleLabel = NSTextField(wrappingLabelWithString: "")
-        statusTitleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        statusTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         statusTitleLabel.textColor = .labelColor
-        statusTitleLabel.preferredMaxLayoutWidth = contentWidth - 24
-        statusTitleLabel.widthAnchor.constraint(equalToConstant: contentWidth - 24).isActive = true
+        statusTitleLabel.preferredMaxLayoutWidth = contentWidth - 135
+        statusTitleLabel.widthAnchor.constraint(equalToConstant: contentWidth - 135).isActive = true
 
-        // 缩进 15 = 圆点 7 + 行内间距 8，所以文字宽度要少这 15
-        statusDetailLabel = hint("", width: contentWidth - 15)
+        powerPillIcon = NSImageView()
+        powerPillIcon.contentTintColor = .secondaryLabelColor
+        powerPillIcon.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            powerPillIcon.widthAnchor.constraint(equalToConstant: 13),
+            powerPillIcon.heightAnchor.constraint(equalToConstant: 13)
+        ])
+        powerPillLabel = NSTextField(labelWithString: "")
+        powerPillLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        powerPillLabel.textColor = .secondaryLabelColor
+        let pill = row([powerPillIcon, powerPillLabel], spacing: 4)
+
+        statusDetailLabel = hint("", width: contentWidth - 19)
         statusDetailLabel.textColor = .systemOrange
         statusDetailLabel.isHidden = true
 
-        let head = row([statusDot, statusTitleLabel])
+        let head = NSStackView(views: [statusDot, statusTitleLabel, pill])
+        head.orientation = .horizontal
         head.alignment = .centerY
-        // 第二行与主句文字左对齐：缩进 = 圆点 7 + 行内间距 8
-        let detailRow = indentBy(statusDetailLabel, 15)
-        detailRow.isHidden = false
+        head.spacing = 10
+        head.translatesAutoresizingMaskIntoConstraints = false
+        let detailRow = indentBy(statusDetailLabel, 19)
 
         let content = NSStackView(views: [head, detailRow])
         content.orientation = .vertical
@@ -2158,7 +2203,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         battValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         battValueLabel.alignment = .right
 
-        stack.addArrangedSubview(group(L("电量保护"), stackOf([
+        stack.addArrangedSubview(group(L("电量保护"), symbol: "battery.25", stackOf([
             formRow(L("阈值"), row([battSlider, battValueLabel])),
             hint(L("用电池放电时，降到这个数值就触发下面的动作；拖到 0 不限制。接电源时不干预。"))
         ])))
@@ -2178,7 +2223,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             views.append(b)
         }
         views.append(indent(battActionDetailLabel))
-        stack.addArrangedSubview(group(L("达到阈值后"), stackOf(views)))
+        stack.addArrangedSubview(group(L("达到阈值后"), symbol: "bolt.shield", stackOf(views)))
 
         return scrollable(stack)
     }
@@ -2187,7 +2232,8 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func buildGeneralPage() -> NSView {
         let stack = column()
 
-        hkEnableBtn = checkbox(L("启用全局热键"), #selector(onHotkeyEnabledToggled(_:)))
+        let (hkEnableRow, hkSw) = toggleRow(L("启用全局热键"), #selector(onHotkeyEnabledToggled(_:)))
+        hkEnableBtn = hkSw
         hkRecorder = HotkeyRecorder(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
         hkRecorder.bezelStyle = .rounded
         hkRecorder.setButtonType(.momentaryPushIn)
@@ -2211,8 +2257,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let checkBtn = NSButton(title: L("运行自检"), target: self, action: #selector(onCheck(_:)))
         for b in [dfltBtn, checkBtn] { b.controlSize = .small }
 
-        stack.addArrangedSubview(group(L("快捷键"), stackOf([
-            hkEnableBtn,
+        stack.addArrangedSubview(group(L("快捷键"), symbol: "command", stackOf([
+            hkEnableRow,
+            hairline(),
             formRow(L("快捷键"), hkRecorder),
             hkStatusLabel,
             row([dfltBtn, checkBtn])
@@ -2232,18 +2279,21 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         restoreValueLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
         restoreValueLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
 
-        stack.addArrangedSubview(group(L("自动恢复兜底"), stackOf([
+        stack.addArrangedSubview(group(L("自动恢复兜底"), symbol: "clock.arrow.circlepath", stackOf([
             formRow(L("黑屏后"), timeoutPop),
             formRow(L("恢复亮度"), restorePop),
             indentBy(row([restoreSlider, restoreValueLabel]), labelWidth + 12),
             hint(L("设为「不启用」则一直保持黑屏，直到手动恢复或退出。"))
         ])))
 
-        loginBtn = checkbox(L("登录时自动启动（菜单栏常驻）"), #selector(onLoginToggled(_:)))
-        autoUpdateBtn = checkbox(L("自动检查更新"), #selector(onAutoUpdateToggled(_:)))
-        stack.addArrangedSubview(group(L("启动"), stackOf([
-            loginBtn,
-            autoUpdateBtn,
+        let (loginRow, loginSw) = toggleRow(L("登录时自动启动（菜单栏常驻）"), #selector(onLoginToggled(_:)))
+        loginBtn = loginSw
+        let (updateRow, updSw) = toggleRow(L("自动检查更新"), #selector(onAutoUpdateToggled(_:)))
+        autoUpdateBtn = updSw
+        stack.addArrangedSubview(group(L("启动"), symbol: "power", stackOf([
+            loginRow,
+            hairline(),
+            updateRow,
             hint(L("每 24 小时查一次版本号；发现新版只在菜单栏打标，不弹窗、不上传任何本机信息。"))
         ])))
 
@@ -2252,7 +2302,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         ver.textColor = .tertiaryLabelColor
         let ghBtn = NSButton(title: L("在 GitHub 上查看"), target: self, action: #selector(onOpenGitHub(_:)))
         ghBtn.controlSize = .small
-        stack.addArrangedSubview(group(L("关于"), stackOf([
+        stack.addArrangedSubview(group(L("关于"), symbol: "info.circle", stackOf([
             row([ver, ghBtn]),
             hint(L("关屏只是把背光调到 0，画面仍在渲染：远程桌面因此可用，也让能碰到键鼠的人能盲操作。")
                  + L("离开前请锁屏（⌃⌘Q）。"))
@@ -2289,10 +2339,40 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }
-    private func checkbox(_ title: String, _ action: Selector) -> NSButton {
-        let b = NSButton(checkboxWithTitle: title, target: self, action: action)
-        b.font = .systemFont(ofSize: 13)
-        return b
+    private func sfIcon(_ name: String, size: CGFloat = 13, color: NSColor = .secondaryLabelColor) -> NSImageView {
+        let iv = NSImageView()
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
+        iv.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        iv.contentTintColor = color
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        return iv
+    }
+    private func toggleRow(_ title: String, _ action: Selector, tag: Int = 0, tip: String? = nil) -> (NSView, NSSwitch) {
+        let lbl = NSTextField(labelWithString: title)
+        lbl.font = .systemFont(ofSize: 13)
+        lbl.textColor = .labelColor
+        let sw = NSSwitch()
+        sw.controlSize = .small
+        sw.target = self
+        sw.action = action
+        sw.tag = tag
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let r = NSStackView(views: [lbl, spacer, sw])
+        r.orientation = .horizontal
+        r.alignment = .centerY
+        r.spacing = 8
+        r.translatesAutoresizingMaskIntoConstraints = false
+        r.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        if let tip { lbl.toolTip = tip; sw.toolTip = tip; r.toolTip = tip }
+        return (r, sw)
+    }
+    private func hairline() -> NSView {
+        let v = NSBox()
+        v.boxType = .separator
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        return v
     }
     private func popup(_ items: [(String, Double)], _ action: Selector) -> NSPopUpButton {
         let p = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -2301,17 +2381,21 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         p.action = action
         return p
     }
-    /// 分组：小节标题放在盒外（13pt 半粗、主色），内容装进圆角填充卡片。
-    /// 这是 macOS 系统设置（Ventura 起）的分组观感——默认 NSBox 把标题以 11pt 灰字
-    /// 嵌进边框缺口，和卡片内的 11pt 说明文字几乎同一视觉重量，扫视时抓不到重点。
-    private func group(_ title: String, _ content: NSStackView) -> NSView {
+    private func group(_ title: String, symbol: String? = nil, _ content: NSStackView) -> NSView {
         let header = NSTextField(labelWithString: title)
         header.font = .systemFont(ofSize: 13, weight: .semibold)
         header.textColor = .labelColor
-        header.translatesAutoresizingMaskIntoConstraints = false
-
+        let headView: NSView
+        if let symbol {
+            let tint = symbol == "bolt.fill"
+                ? NSColor(calibratedRed: 0.91, green: 0.29, blue: 0.15, alpha: 1.0)
+                : NSColor.secondaryLabelColor
+            headView = row([sfIcon(symbol, size: 12.5, color: tint), header], spacing: 6)
+        } else {
+            headView = header
+        }
         let box = card(content)
-        let s = NSStackView(views: [header, box])
+        let s = NSStackView(views: [headView, box])
         s.orientation = .vertical
         s.alignment = .leading
         s.spacing = 6
@@ -2414,15 +2498,15 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     /// 一套电源方案的三行 UI。三项互不排斥，可任意组合：
     /// 前两项一个管系统睡眠、一个管显示器睡眠，合盖行为独立于两者。
     /// 三项的解释进 toolTip：三行控件配三行小字时，读者会先读小字再看控件。
-    private func planRows(keep: inout NSButton!, disp: inout NSButton!,
+    private func planRows(keep: inout NSSwitch!, disp: inout NSSwitch!,
                           lid: inout NSPopUpButton!, ac: Bool) -> NSStackView {
         let tag = ac ? 0 : 1
-        keep = checkbox(L("息屏后保持唤醒"), #selector(onPlanToggled(_:)))
-        keep.tag = tag
-        keep.toolTip = L("屏幕照常熄灭，但系统不睡 —— 息屏期间远程桌面仍能连上")
-        disp = checkbox(L("保持屏幕常亮"), #selector(onPlanToggled(_:)))
-        disp.tag = tag
-        disp.toolTip = L("显示器不熄、系统也不睡；屏幕一直亮着，较耗电")
+        let (keepRow, keepSw) = toggleRow(L("息屏后保持唤醒"), #selector(onPlanToggled(_:)), tag: tag,
+            tip: L("屏幕照常熄灭，但系统不睡 —— 息屏期间远程桌面仍能连上"))
+        keep = keepSw
+        let (dispRow, dispSw) = toggleRow(L("保持屏幕常亮"), #selector(onPlanToggled(_:)), tag: tag,
+            tip: L("显示器不熄、系统也不睡；屏幕一直亮着，较耗电"))
+        disp = dispSw
         lid = NSPopUpButton(frame: .zero, pullsDown: false)
         lid.addItems(withTitles: LidAction.allCases.map { $0.title })
         lid.target = self; lid.action = #selector(onPlanLidChanged(_:))
@@ -2430,7 +2514,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         lid.toolTip = ac
             ? L("接着电源时合盖常开，选「保持唤醒」即可。")
             : L("用电池时建议保持「睡眠」，免得合上就在包里一直耗电。")
-        return stackOf([keep, disp, formRow(L("合盖时"), lid)])
+        return stackOf([keepRow, hairline(), dispRow, hairline(), formRow(L("合盖时"), lid)])
     }
 
     /// 命令输入框。用等宽字体：命令里常见路径与参数，比例字体下容易看错字符。
@@ -2544,8 +2628,14 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         statusDetailLabel?.invalidateIntrinsicContentSize()
         // 圆点颜色是这一屏唯一的「整体判断」：绿=全部生效，橙=有项目没生效。
         // 用颜色而不是再加一行「全部生效」——后者在 99% 的时间里都是噪声。
-        statusDot?.layer?.backgroundColor = (inactive.isEmpty ? NSColor.systemGreen
-                                                              : NSColor.systemOrange).cgColor
+        let braun = NSColor(calibratedRed: 0.91, green: 0.29, blue: 0.15, alpha: 1.0)
+        statusDot?.layer?.backgroundColor = (!inactive.isEmpty ? NSColor.systemOrange
+                                             : (ctl.blacked ? braun : NSColor.systemGreen)).cgColor
+        let bs = batteryStatus()
+        let sym = onBat ? "battery.75" : "bolt.fill"
+        powerPillIcon?.image = NSImage(systemSymbolName: sym, accessibilityDescription: nil)
+        powerPillIcon?.contentTintColor = onBat ? .secondaryLabelColor : braun
+        powerPillLabel?.stringValue = bs.percent >= 0 ? "\(bs.percent)%" : (onBat ? L("电池") : L("电源"))
         lidBlackoutBtn?.state = cfg.lidBlackout ? .on : .off
         // 熄屏由合盖守护执行，守护没开时这一项无从生效——禁用，避免「勾了却没反应」
         lidBlackoutBtn?.isEnabled = ctl.lidOn
@@ -2568,7 +2658,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     /// 复选项改动：tag 0 = 接通电源，1 = 使用电池
-    @objc private func onPlanToggled(_ sender: NSButton) {
+    @objc private func onPlanToggled(_ sender: NSSwitch) {
         let on = sender.state == .on
         if sender.tag == 0 {
             if sender === acKeepBtn { cfg.planAC.keepAwake = on } else { cfg.planAC.displayOn = on }
@@ -2616,33 +2706,20 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     /// 调用 CLI 完成提权安装：密码框由系统弹出，App 不接触凭据
     @objc private func onInstallHelper(_ sender: Any?) {
-        let cands = ["/opt/homebrew/bin/lidkeep", "/usr/local/bin/lidkeep"]
-        guard let cli = cands.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+        guard let cli = findCLIBinary() else {
             let a = NSAlert(); a.messageText = L("未找到命令行工具")
             a.informativeText = L("请先在终端安装 lidkeep，或手动执行：\nlidkeep nosleep install-helper")
             a.runModal(); return
         }
         let uninstall = helperInstalled()
         helperBtn.isEnabled = false
-        // 密码框会阻塞，必须放到后台线程；否则设置面板会卡住直到用户输入完成
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: cli)
-            p.arguments = ["nosleep", uninstall ? "uninstall-helper" : "install-helper"]
-            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-            var out = ""
-            if (try? p.run()) != nil {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                out = String(data: data, encoding: .utf8) ?? ""
-            } else { out = (L("无法启动 ") + "\(cli)") }
-            DispatchQueue.main.async {
-                self.helperBtn.isEnabled = true
-                self.syncNosleep()
-                let a = NSAlert()
-                a.messageText = uninstall ? L("卸载提权助手") : L("安装提权助手")
-                a.informativeText = out.isEmpty ? L("已完成（无输出）") : out
-                a.runModal()
-            }
+        runCLIAsync(cli: cli, args: ["nosleep", uninstall ? "uninstall-helper" : "install-helper"]) { [weak self] out in
+            self?.helperBtn.isEnabled = true
+            self?.syncNosleep()
+            let a = NSAlert()
+            a.messageText = uninstall ? L("卸载提权助手") : L("安装提权助手")
+            a.informativeText = out.isEmpty ? L("已完成（无输出）") : out
+            a.runModal()
         }
     }
     private func refreshPerm() {
@@ -2792,28 +2869,13 @@ final class SettingsPanel: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     private func setLoginItem(_ on: Bool) {
-        guard on else {
-            sh("/bin/launchctl", ["bootout", "gui/\(getuid())/\(barLabel)"])
-            try? fm.removeItem(atPath: barPlist)
-            blog("bar: 已关闭登录自启")
-            return
-        }
-        let exe = appPath + "/Contents/MacOS/LidKeep"
-        guard fm.fileExists(atPath: exe) else { return }
-        let plist = loginItemPlist()
-        try? plist.write(toFile: barPlist, atomically: true, encoding: .utf8)
-        let gui = "gui/\(getuid())"
-        sh("/bin/launchctl", ["bootout", "\(gui)/\(barLabel)"])
-        let r = sh("/bin/launchctl", ["bootstrap", gui, barPlist])
-        if r != 0 { sh("/bin/launchctl", ["load", "-w", barPlist]) }
-        sh("/bin/launchctl", ["kickstart", "-k", "\(gui)/\(barLabel)"])
-        if r != 0 {
-            let a = NSAlert()
-            a.alertStyle = .warning
+        guard !on || fm.fileExists(atPath: appPath + "/Contents/MacOS/LidKeep") else { return }
+        let r = applyLoginAgent(enabled: on, kickstart: on)
+        if on && r != 0 {
+            let a = NSAlert(); a.alertStyle = .warning
             a.messageText = L("已写入配置，但未能注册到 launchd")
-            a.informativeText = (L("请在「终端」中执行：\n\nlaunchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/") + "\(barLabel)" + L(".plist\n\n或在系统设置的「登录项」里手动添加 ") + "\(appPath)")
-            a.addButton(withTitle: L("好"))
-            a.runModal()
+            a.informativeText = L("请在「终端」中执行：\n\nlaunchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/") + barLabel + L(".plist\n\n或在系统设置的「登录项」里手动添加 ") + appPath
+            a.addButton(withTitle: L("好")); a.runModal()
         }
         blog("bar: 登录自启 -> \(on)")
     }
@@ -2991,6 +3053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         //   ③ 合盖后不睡眠 —— 合盖也持续运行（长期模式，重启自动恢复）
         toggleItem = NSMenuItem(title: L("关闭显示器"), action: #selector(toggle(_:)), keyEquivalent: "")
         toggleItem.target = self
+        toggleItem.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
         toggleItem.toolTip = L("立即熄灭屏幕，机器保持运行；再点一次（或按热键）恢复")
         m.addItem(toggleItem)
         // 电源方案：三个互不排斥的开关 + 合盖行为二选一。
@@ -3036,16 +3099,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(setupItem)
         m.addItem(.separator())
         let set = NSMenuItem(title: L("设置…"), action: #selector(openSettings(_:)), keyEquivalent: ",")
+        set.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         set.target = self; m.addItem(set)
         loginItem = NSMenuItem(title: L("登录时启动"), action: #selector(toggleLogin(_:)), keyEquivalent: "")
         loginItem.target = self; m.addItem(loginItem)
         m.addItem(.separator())
         let upd = NSMenuItem(title: L("检查更新…"), action: #selector(checkUpdate(_:)), keyEquivalent: "")
+        upd.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
         upd.target = self; m.addItem(upd)
         let about = NSMenuItem(title: L("关于 LidKeep"), action: #selector(showAbout(_:)), keyEquivalent: "")
+        about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
         about.target = self; m.addItem(about)
         m.addItem(.separator())
         let q = NSMenuItem(title: L("退出"), action: #selector(quit(_:)), keyEquivalent: "q")
+        q.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         q.target = self; m.addItem(q)
         return m
     }
@@ -3123,31 +3190,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 一键防睡眠：调 CLI `nosleep setup`（装助手弹系统密码框 + 开联动 + 立即防睡眠）
     @objc private func runSetup(_ sender: Any?) {
-        let cands = ["/opt/homebrew/bin/lidkeep", "/usr/local/bin/lidkeep"]
-        guard let cli = cands.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+        guard let cli = findCLIBinary() else {
             let a = NSAlert(); a.messageText = L("未找到命令行工具")
             a.informativeText = L("请先安装 lidkeep 命令行工具（.pkg 安装包已包含）。")
             a.runModal(); return
         }
         setupItem.isEnabled = false
-        // 密码框会阻塞，必须放后台线程，否则菜单会卡住直到用户输入完成
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: cli)
-            p.arguments = ["nosleep", "setup"]
-            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-            var out = ""
-            if (try? p.run()) != nil {
-                out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                p.waitUntilExit()
-            } else { out = (L("无法启动 ") + "\(cli)") }
-            DispatchQueue.main.async {
-                self.setupItem.isEnabled = true
-                self.refreshUI()
-                let a = NSAlert()
-                a.messageText = L("一键防睡眠")
-                a.informativeText = out.isEmpty ? L("已完成") : out
-                a.runModal()
-            }
+        runCLIAsync(cli: cli, args: ["nosleep", "setup"]) { [weak self] out in
+            self?.setupItem.isEnabled = true
+            self?.refreshUI()
+            let a = NSAlert()
+            a.messageText = L("一键防睡眠")
+            a.informativeText = out.isEmpty ? L("已完成") : out
+            a.runModal()
         }
     }
 
@@ -3279,24 +3334,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func toggleLogin(_ sender: Any?) {
         let on = !(loginItem.state == .on)
-        let exe = Bundle.main.bundlePath + "/Contents/MacOS/LidKeep"
-        guard fm.fileExists(atPath: exe) else { return }
-        let plist = loginItemPlist()
-        if on {
-            try? plist.write(toFile: barPlist, atomically: true, encoding: .utf8)
-            let gui = "gui/\(getuid())"
-            sh("/bin/launchctl", ["bootout", "\(gui)/\(barLabel)"])
-            var r = sh("/bin/launchctl", ["bootstrap", gui, barPlist])
-            if r != 0 { r = sh("/bin/launchctl", ["load", "-w", barPlist]) }
-            if r != 0 {
-                let a = NSAlert(); a.alertStyle = .warning
-                a.messageText = L("已写入配置，但未能注册 launchd")
-                a.informativeText = (L("请在终端执行：\nlaunchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/") + "\(barLabel)" + ".plist")
-                a.addButton(withTitle: L("好")); a.runModal()
-            }
-        } else {
-            sh("/bin/launchctl", ["bootout", "gui/\(getuid())/\(barLabel)"])
-            try? fm.removeItem(atPath: barPlist)
+        guard !on || fm.fileExists(atPath: Bundle.main.bundlePath + "/Contents/MacOS/LidKeep") else { return }
+        if applyLoginAgent(enabled: on) != 0 && on {
+            let a = NSAlert(); a.alertStyle = .warning
+            a.messageText = L("已写入配置，但未能注册 launchd")
+            a.informativeText = L("请在终端执行：\nlaunchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/") + barLabel + ".plist"
+            a.addButton(withTitle: L("好")); a.runModal()
         }
         refreshUI()
     }

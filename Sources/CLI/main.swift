@@ -65,9 +65,11 @@ func isOurs(_ pid: Int32) -> Bool { pidIsProbablyOurs(pid) }
 // MARK: - 轮询等待（比固定 usleep 可靠：慢机器上不会误判超时）
 func waitUntil(timeout: TimeInterval, _ predicate: () -> Bool) -> Bool {
     let end = Date().addingTimeInterval(timeout)
+    var delayUs: useconds_t = 5_000
     while Date() < end {
         if predicate() { return true }
-        usleep(100_000)
+        usleep(delayUs)
+        if delayUs < 50_000 { delayUs = min(50_000, delayUs * 2) }
     }
     return predicate()
 }
@@ -268,10 +270,19 @@ func nosleepInfo() -> NosleepInfo? {
 func thirdPartySleepHolder() -> String? {
     let names = ["UURemote", "ToDesk", "SunloginClient", "SunloginAword", "OrayRemote",
                  "TeamViewer", "AnyDesk", "RustDesk", "rustdesk", "Parsec", "Splashtop"]
-    for n in names {
-        if let out = runCapture("/usr/bin/pgrep", ["-f", n]), !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return n
-        }
+    let count = proc_listallpids(nil, 0)
+    guard count > 0 else { return nil }
+    var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+    let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
+    let total = Int(bytes) / MemoryLayout<pid_t>.stride
+    var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    for i in 0..<total {
+        let pid = pids[i]
+        guard pid > 1 else { continue }
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { continue }
+        let path = String(cString: buf)
+        for n in names where path.contains(n) { return n }
     }
     return nil
 }

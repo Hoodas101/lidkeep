@@ -40,7 +40,7 @@ macOS 把「熄屏」和「休眠」死死绑在了一起：系统休眠屏幕�
 ## 10 秒完成安装
 
 ### 方式一：直接下载安装包（推荐大多数用户）
-1. 前往 [**Latest Release**](../../releases/latest) 下载 **`LidKeep-2.3.0.pkg`**（双击一步装好菜单栏 App + 命令行）或 **`LidKeep-2.3.0.dmg`**。
+1. 前往 [**Latest Release**](../../releases/latest) 下载 **`LidKeep-2.3.1.pkg`**（双击一步装好菜单栏 App + 命令行）或 **`LidKeep-2.3.1.dmg`**。
 2. 安装后随时按 **`⌃⌥⌘B`** 即可一键黑屏 / 恢复显示。
 
 ### 方式二：Homebrew

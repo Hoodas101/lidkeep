@@ -40,7 +40,7 @@ macOS ties **screen off** and **system sleep** together. Sleep the display and T
 ## Install in 10 Seconds
 
 ### Option 1: Direct Download (Recommended for Most Users)
-1. Download **`LidKeep-2.3.0.pkg`** (one-click installer for App + CLI) or **`LidKeep-2.3.0.dmg`** from [**Latest Release**](../../releases/latest).
+1. Download **`LidKeep-2.3.1.pkg`** (one-click installer for App + CLI) or **`LidKeep-2.3.1.dmg`** from [**Latest Release**](../../releases/latest).
 2. Double-click to install, then press **`⌃⌥⌘B`** anytime to black out or restore your screen.
 
 ### Option 2: Homebrew

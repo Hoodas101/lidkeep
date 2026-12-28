@@ -933,7 +933,7 @@ LIDKEEP_DATA_DIR="$_iso" "$B" config --timeout 777 >/dev/null 2>&1
 _iso_t=$(py -c "import json,sys;print(int(json.load(open(sys.argv[1]))['timeout']))" "$_iso/config.json" 2>/dev/null)
 _iso_after=$(_sig "$REAL_CFG")
 rm -rf "$_iso"
-if [ "$_iso_t" = "777" ] && [ -n "$_iso_before" ] && [ "$_iso_before" = "$_iso_after" ]; then
+if [ "$_iso_t" = "777" ] && [ "$_iso_before" = "$_iso_after" ] && { [ -n "$_iso_before" ] || [ ! -e "$REAL_CFG" ]; }; then
     ok "隔离目录里的写入生效，且用户那份 config.json 一字未动"
 else
     bad "隔离没有真正生效（用户配置可能被改写）" \
