@@ -415,9 +415,9 @@ n_orphan=$(grep -cE '^\s*had_[a-z_]+=0$' dev-tools/smoke.sh || true)
 # ---------------------------------------------------------------
 sec "多语言表完整性"
 
-for lg in EN JA KO DE FR ES; do
-    n=$(grep -c '"' "Sources/Shared/L10n$lg.swift")
-    if [ "$n" -gt 400 ]; then ok "L10n$lg 表条目 $n"; else bad "L10n$lg" "只有 $n 条"; fi
+for lg in en ja ko de fr es; do
+    n=$(py -c "import json; print(len(json.load(open('Resources/l10n/$lg.json', encoding='utf-8'))))")
+    if [ "$n" -gt 400 ]; then ok "L10n($lg.json) 表条目 $n"; else bad "L10n($lg.json)" "只有 $n 条"; fi
 done
 
 # ---------------------------------------------------------------

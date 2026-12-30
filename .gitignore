@@ -32,3 +32,5 @@ docs/promo/.*
 
 # CI 生成的 release 正文（由 CHANGELOG.md 抽取）
 RELEASE_NOTES.md
+
+rust-core/target/

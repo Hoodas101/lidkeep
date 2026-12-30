@@ -1,0 +1,63 @@
+# Makefile.rust — LidKeep Rust Core (universal arm64 + x86_64) + Thin Swift AppKit Shell
+# 用法：
+#   make -f Makefile.rust rust-all     构建通用 Rust 静态库 liblidkeep_core.a 与原生 CLI build/rust/lidkeep-rs
+#   make -f Makefile.rust app-rust     链接 Rust 核心 + 外置 L10n JSON 完整构建 build/LidKeep.app
+#   make -f Makefile.rust verify       运行 Rust 单元测试、L10n 校验并实测 CLI 冷启动耗时
+
+RUST_DIR   := rust-core
+BUILD_DIR  := build/rust
+ARM_TARGET := aarch64-apple-darwin
+X64_TARGET := x86_64-apple-darwin
+HEADER     := $(RUST_DIR)/include/lidkeep_core.h
+SHARED_RS  := Sources/Shared/Config.swift Sources/Shared/L10n.swift Sources/Shared/Notify.swift \
+              Sources/Shared/Ownership.swift Sources/Shared/PowerPlan.swift Sources/Shared/RuntimeState.swift \
+              Sources/Shared/SMC.swift Sources/Shared/SystemState.swift Sources/Shared/RustBridge.swift \
+              Sources/Shared/Version.swift
+
+.PHONY: rust-targets rust-all app-rust verify clean-rust
+
+rust-targets:
+	@rustup target add $(ARM_TARGET) $(X64_TARGET) >/dev/null 2>&1 || true
+
+rust-all: rust-targets
+	@mkdir -p $(BUILD_DIR)
+	cd $(RUST_DIR) && cargo build --release --target $(ARM_TARGET)
+	cd $(RUST_DIR) && cargo build --release --target $(X64_TARGET)
+	lipo -create \
+		$(RUST_DIR)/target/$(ARM_TARGET)/release/liblidkeep_core.a \
+		$(RUST_DIR)/target/$(X64_TARGET)/release/liblidkeep_core.a \
+		-output $(BUILD_DIR)/liblidkeep_core.a
+	lipo -create \
+		$(RUST_DIR)/target/$(ARM_TARGET)/release/lidkeep \
+		$(RUST_DIR)/target/$(X64_TARGET)/release/lidkeep \
+		-output $(BUILD_DIR)/lidkeep-rs
+	@echo "==> 通用 Rust 产物就绪: $(BUILD_DIR)/liblidkeep_core.a & $(BUILD_DIR)/lidkeep-rs"
+	@ls -lh $(BUILD_DIR)/liblidkeep_core.a $(BUILD_DIR)/lidkeep-rs
+
+app-rust: rust-all
+	@mkdir -p build/LidKeep.app/Contents/MacOS build/LidKeep.app/Contents/Resources/l10n
+	@test -f Sources/Shared/Version.swift || printf 'let LK_VERSION = "2.3.1"\nlet LK_COMMIT = "rust"\n' > Sources/Shared/Version.swift
+	swiftc -O -target arm64-apple-macosx13.0 -import-objc-header $(HEADER) \
+		$(SHARED_RS) Sources/Bar/main.swift \
+		-L$(BUILD_DIR) -llidkeep_core -framework IOKit -framework CoreFoundation -framework CoreGraphics \
+		-o $(BUILD_DIR)/LidKeep-arm64
+	swiftc -O -target x86_64-apple-macosx13.0 -import-objc-header $(HEADER) \
+		$(SHARED_RS) Sources/Bar/main.swift \
+		-L$(BUILD_DIR) -llidkeep_core -framework IOKit -framework CoreFoundation -framework CoreGraphics \
+		-o $(BUILD_DIR)/LidKeep-x86_64
+	lipo -create $(BUILD_DIR)/LidKeep-arm64 $(BUILD_DIR)/LidKeep-x86_64 -output build/LidKeep.app/Contents/MacOS/LidKeep
+	cp -f Sources/Info.plist build/LidKeep.app/Contents/Info.plist
+	@test -f Sources/AppIcon.icns && cp -f Sources/AppIcon.icns build/LidKeep.app/Contents/Resources/AppIcon.icns || true
+	cp -f Resources/l10n/*.json build/LidKeep.app/Contents/Resources/l10n/
+	@echo "==> 通用 LidKeep.app（Rust Core + 外置 L10n）构建完成: build/LidKeep.app"
+
+verify: rust-all
+	@echo "==> 1. Rust 核心单元测试："
+	cd $(RUST_DIR) && cargo test
+	@echo "==> 2. 多语言 JSON 键一致性校验："
+	python3 dev-tools/check-l10n.py .
+	@echo "==> 3. 原生 Rust CLI 冷启动耗时 (status)："
+	@time $(BUILD_DIR)/lidkeep-rs status
+
+clean-rust:
+	rm -rf $(BUILD_DIR) $(RUST_DIR)/target
